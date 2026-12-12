@@ -1,0 +1,188 @@
+### EpdController
+Compiled from "EpdController.java"
+public abstract class com.onyx.android.sdk.api.device.epd.EpdController {
+  public static final int STROKE_STYLE_PENCIL;
+  public static final int STROKE_STYLE_BRUSH;
+  public static final int STROKE_STYLE_MARKER;
+  public static final int STROKE_STYLE_NEO_BRUSH;
+  public static final int STROKE_STYLE_CHARCOAL;
+  public static int SCHEME_START;
+  public static int SCHEME_NORMAL;
+  public static int SCHEME_KEYBOARD;
+  public static int SCHEME_SCRIBBLE;
+  public static int SCHEME_APPLICATION_ANIMATION;
+  public static int SCHEME_SYSTEM_ANIMATION;
+  public static int SCHEME_END;
+  public static final java.lang.String ENABLE_SYSTEM_CTP_ACTION;
+  public static final java.lang.String RESET_SYSTEM_CTP_ACTION;
+  public static final java.lang.String CTP_STATUS_CHANGE_ACTION;
+  public static final float MAX_TOUCH_PRESSURE;
+  public static void invalidate(android.view.View, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static void invalidate(android.view.View, int, int, int, int, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static void postInvalidate(android.view.View, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static boolean enableScreenUpdate(android.view.View, boolean);
+  public static boolean setViewDefaultUpdateMode(android.view.View, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static com.onyx.android.sdk.api.device.epd.UpdateMode getViewDefaultUpdateMode(android.view.View);
+  public static boolean isDeepGcMode(android.view.View);
+  public static void useFastScheme();
+  public static void resetUpdateMode(android.view.View);
+  public static boolean resetViewUpdateMode(android.view.View);
+  public static com.onyx.android.sdk.api.device.epd.UpdateMode getSystemDefaultUpdateMode();
+  public static boolean setSystemDefaultUpdateMode(com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static boolean applyAppScopeUpdate(java.lang.String, boolean, boolean, com.onyx.android.sdk.api.device.epd.UpdateMode, int);
+  public static boolean clearAppScopeUpdate();
+  public static boolean clearAppScopeUpdate(boolean);
+  public static boolean applyTransientUpdate(com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static boolean clearTransientUpdate(android.view.View, boolean);
+  public static boolean clearTransientUpdate(boolean);
+  public static boolean setDisplayScheme(int);
+  public static boolean applySystemFastMode(boolean);
+  public static com.onyx.android.sdk.api.device.epd.UpdateOption getAppScopeRefreshMode();
+  public static boolean setAppScopeRefreshMode(com.onyx.android.sdk.api.device.epd.UpdateOption);
+  public static void waitForUpdateFinished();
+  public static void refreshScreen(android.view.View, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static void refreshScreenRegion(android.view.View, int, int, int, int, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static boolean supportRegal();
+  public static boolean isRegalEnabled();
+  public static void holdDisplay(boolean, com.onyx.android.sdk.api.device.epd.UpdateMode, int);
+  public static void byPass(int);
+  public static void setStrokeWidth(float);
+  public static void setStrokeStyle(int);
+  public static void setStrokeColor(int);
+  public static void setScreenHandWritingPenState(android.view.View, int);
+  public static boolean isValidPenState();
+  public static int getPenState();
+  public static void setScreenHandWritingRegionLimit(android.view.View, int, int, int, int);
+  public static void setScreenHandWritingRegionMode(android.view.View, int);
+  public static void setScreenHandWritingRegionLimit(android.view.View);
+  public static void setScreenHandWritingRegionLimit(android.view.View, int[]);
+  public static void setScreenHandWritingRegionLimit(android.view.View, android.graphics.Rect[]);
+  public static void setScreenHandWritingRegionExclude(android.view.View, android.graphics.Rect[]);
+  public static void setScreenHandWritingRegionConfig(android.graphics.Rect, com.onyx.android.sdk.api.data.model.StrokeConfig[]);
+  public static void clearScreenHandWritingRegionConfig();
+  public static boolean drawScreenHandWritingBitmap(android.graphics.Bitmap, android.graphics.Point);
+  public static float startStroke(float, float, float, float, float, float);
+  public static float addStrokePoint(float, float, float, float, float, float);
+  public static float finishStroke(float, float, float, float, float, float);
+  public static void enterScribbleMode(android.view.View);
+  public static void leaveScribbleMode(android.view.View);
+  public static void enablePost(android.view.View, int);
+  public static void enablePost(int);
+  public static void enterScribbleMode();
+  public static void leaveScribbleMode();
+  public static void resetEpdPost();
+  public static void setPainterStyle(boolean, android.graphics.Paint$Style, android.graphics.Paint$Join, android.graphics.Paint$Cap);
+  public static void moveTo(float, float, float);
+  public static void moveTo(android.view.View, float, float, float);
+  public static void moveTo(android.view.View, float, float, float, float);
+  public static void lineTo(float, float, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static void lineTo(android.view.View, float, float, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static void lineTo(android.view.View, float, float, com.onyx.android.sdk.api.device.epd.UpdateMode, float);
+  public static void quadTo(float, float, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static void quadTo(android.view.View, float, float, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static void quadTo(android.view.View, float, float, com.onyx.android.sdk.api.device.epd.UpdateMode, float);
+  public static void penUp();
+  public static void disableA2ForSpecificView(android.view.View);
+  public static void enableA2ForSpecificView(android.view.View);
+  public static void setWebViewContrastOptimize(android.webkit.WebView, boolean);
+  public static android.graphics.Matrix getRawTouchPointToScreenMatrix();
+  public static void mapToView(android.view.View, float[], float[]);
+  public static void mapToEpd(android.view.View, float[], float[]);
+  public static android.graphics.Rect mapToEpd(android.view.View, android.graphics.Rect);
+  public static void mapFromRawTouchPoint(android.view.View, float[], float[]);
+  public static void mapToRawTouchPoint(android.view.View, float[], float[]);
+  public static android.graphics.RectF mapToRawTouchPoint(android.view.View, android.graphics.RectF);
+  public static float getTouchWidth();
+  public static float getTouchHeight();
+  public static float getMaxTouchPressure();
+  public static float getEpdWidth();
+  public static float getEpdHeight();
+  public static void setUpRegalPlus(android.view.View);
+  public static void enableRegal();
+  public static void disableRegal();
+  public static void enableColorCU();
+  public static void disableColorCU();
+  public static void enableColorAdjust();
+  public static void disableColorAdjust();
+  public static void enableDither(boolean);
+  public static void applySaturation(int);
+  public static void applyBrightness(int);
+  public static void enableNightMode();
+  public static void enableNightModeAndClear();
+  public static void disableNightMode();
+  public static void enableNightMode(boolean);
+  public static void disableNightMode(boolean);
+  public static boolean isSupportNightMode();
+  public static void setUpdListSize(int);
+  public static void resetUpdListSize();
+  public static boolean inSystemFastMode();
+  public static boolean isInFastMode();
+  public static void setAppCTPDisableRegion(android.content.Context, int[]);
+  public static void setAppCTPDisableRegion(android.content.Context, android.graphics.Rect[]);
+  public static void setAppCTPDisableRegion(android.content.Context, int[], int[]);
+  public static void setAppCTPDisableRegion(android.content.Context, android.graphics.Rect[], android.graphics.Rect[]);
+  public static boolean isCTPDisableRegion(android.content.Context);
+  public static void appResetCTPDisableRegion(android.content.Context);
+  public static void setSystemCTPDisableRegion(android.content.Context);
+  public static void systemResetCTPDisableRegion(android.content.Context);
+  public static void dumpCTPInfo(android.content.Context);
+  public static boolean isCTPPowerOn();
+  public static boolean isEMTPPowerOn();
+  public static void powerCTP(boolean);
+  public static void powerEMTP(boolean);
+  public static void switchToA2Mode();
+  public static void applyGammaCorrection(boolean, int);
+  public static void applyMonoLevel(int);
+  public static void applyColorFilter(int);
+  public static void applyGCOnce();
+  public static void setTrigger(int);
+  public static void repaintEveryThing();
+  public static void repaintEveryThing(com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static void fillWhiteOnWakeup(boolean, com.onyx.android.sdk.api.device.epd.UpdateMode);
+  public static void useGCForNewSurface(boolean);
+  public static void setAutoSyncBufEnable(boolean);
+  public static void handwritingRepaint(android.view.View, int, int, int, int);
+  public static void handwritingRepaint(android.view.View, android.graphics.Rect);
+  public static void setEpdTurbo(int);
+  public static void resetEpd(android.content.Context);
+  static {};
+}
+
+### EpdDeviceManager
+Error: class not found: com.onyx.android.sdk.api.device.epd.EpdDeviceManager
+
+### TouchHelper
+Error: class not found: com.onyx.android.sdk.pen.TouchHelper
+
+### RawInputCallback
+Error: class not found: com.onyx.android.sdk.pen.TouchHelper$RawInputCallback
+
+### UpdateMode
+Compiled from "UpdateMode.java"
+public final class com.onyx.android.sdk.api.device.epd.UpdateMode extends java.lang.Enum<com.onyx.android.sdk.api.device.epd.UpdateMode> {
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode None;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode DU;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode DU4;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode GU;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode GU_FAST;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode GC;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode GCC;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode DEEP_GC;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode ANIMATION;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode ANIMATION_QUALITY;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode ANIMATION_MONO;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode ANIMATION_X;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode GC4;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode REGAL;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode REGAL_D;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode REGAL_PLUS;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode DU_QUALITY;
+  public static final com.onyx.android.sdk.api.device.epd.UpdateMode HAND_WRITING_REPAINT_MODE;
+  public static com.onyx.android.sdk.api.device.epd.UpdateMode[] values();
+  public static com.onyx.android.sdk.api.device.epd.UpdateMode valueOf(java.lang.String);
+  public static com.onyx.android.sdk.api.device.epd.UpdateMode getTypeByName(java.lang.String);
+  static {};
+}
+
+### PenState
+Error: class not found: com.onyx.android.sdk.api.device.epd.PenState

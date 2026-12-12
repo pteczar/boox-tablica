@@ -1,0 +1,835 @@
+package pl.teczar.onyxspike;
+
+import android.app.Activity;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Point;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.Gravity;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+
+import com.onyx.android.sdk.api.data.model.StrokeConfig;
+import com.onyx.android.sdk.api.device.EpdDeviceManager;
+import com.onyx.android.sdk.api.device.epd.EpdController;
+import com.onyx.android.sdk.api.device.epd.UpdateMode;
+import com.onyx.android.sdk.data.note.TouchPoint;
+import com.onyx.android.sdk.pen.RawInputCallback;
+import com.onyx.android.sdk.pen.TouchHelper;
+import com.onyx.android.sdk.pen.data.TouchPointList;
+
+import java.util.Collections;
+import java.util.Locale;
+
+/**
+ * v8: SurfaceView + FEATURE_APP_PEN_TOUCH_RENDER + render=true (konfiguracja, ktora na 4.2.1
+ * dawala punkty) na firmware 4.3.1 z odblokowanym hidden API. Cel: sprawdzic, czy wracaja callbacki.
+ */
+public class MainActivity extends Activity {
+
+    private static final String TAG = "ONYXSPIKE";
+
+    private TouchHelper touchHelper;
+    private InkSurface surface;
+    private TextView hud;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private volatile int moves = 0, lists = 0, totalPts = 0;
+    private volatile long tBegin = 0, tEnd = 0;
+    private volatile boolean surfaceReady = false, inited = false;
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        FrameLayout root = new FrameLayout(this);
+        surface = new InkSurface(this);
+        root.addView(surface, new FrameLayout.LayoutParams(-1, -1));
+
+        hud = new TextView(this);
+        hud.setTextColor(Color.rgb(200, 0, 0));
+        hud.setTextSize(19f);
+        hud.setPadding(26, 22, 26, 22);
+        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(-2, -2);
+        hp.gravity = Gravity.TOP | Gravity.START;
+        root.addView(hud, hp);
+
+        Button bStyle = new Button(this);
+        bStyle.setText("STYL");
+        bStyle.setAllCaps(false);
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(260, 150);
+        bp.gravity = Gravity.TOP | Gravity.END;
+        bp.topMargin = 20; bp.rightMargin = 20;
+        bStyle.setOnClickListener(v -> cycleStyle());
+        styleBtn = bStyle;
+        bStyle.setText("STYL 1/" + STYLES.length + " PENCIL");
+        root.addView(bStyle, bp);
+
+        Button bCal = new Button(this);
+        bCal.setText("KALIBRACJA");
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(300, 220);
+        cp.gravity = Gravity.TOP | Gravity.END;
+        cp.topMargin = 190; cp.rightMargin = 20;
+        bCal.setOnClickListener(v -> runCalibration());
+        root.addView(bCal, cp);
+
+        for (int i = 0; i < 4; i++) {
+            CalibView cv = new CalibView(this);
+            FrameLayout.LayoutParams gp = new FrameLayout.LayoutParams(CALIB_S, CALIB_S);
+            gp.leftMargin = CALIB_POS[i][0]; gp.topMargin = CALIB_POS[i][1];
+            cv.setLayoutParams(gp);
+            cv.setVisibility(View.INVISIBLE);
+            root.addView(cv);
+            calibs[i] = cv;
+        }
+
+        Button bReg = new Button(this);
+        bReg.setText("REGION\nOFF");
+        FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(300, 200);
+        rp.gravity = Gravity.TOP | Gravity.END;
+        rp.topMargin = 430; rp.rightMargin = 20;
+        bReg.setOnClickListener(v -> { toggleRegion(); bReg.setText(regionOn ? "REGION\nON" : "REGION\nOFF"); });
+        root.addView(bReg, rp);
+
+        setContentView(root);
+        ui.post(hudTick);
+        ui.post(postTick);
+    }
+
+    private static final int[] STYLES = {
+            TouchHelper.STROKE_STYLE_PENCIL,
+            TouchHelper.STROKE_STYLE_FOUNTAIN,
+            TouchHelper.STROKE_STYLE_MARKER,
+            TouchHelper.STROKE_STYLE_SQUARE_PEN,
+            TouchHelper.STROKE_STYLE_NEO_BRUSH,
+            TouchHelper.STROKE_STYLE_CHARCOAL,
+            TouchHelper.STROKE_STYLE_CHARCOAL_V2,
+    };
+    private static final String[] STYLE_NAMES = {"PENCIL","FOUNTAIN","MARKER","SQUARE","BRUSH","CHARCOAL","CHARCOAL2"};
+    private int styleIdx = 0;
+
+    private void cycleStyle() {
+        styleIdx = (styleIdx + 1) % STYLES.length;
+        if (touchHelper == null) return;
+        try {
+            touchHelper.setStrokeStyle(STYLES[styleIdx]);
+            touchHelper.setStrokeWidth(3f);
+            touchHelper.setStrokeColor(Color.BLACK);
+            Log.i(TAG, "STYLE_SET " + STYLE_NAMES[styleIdx]);
+        } catch (Throwable t) { Log.w(TAG, "STYLE_SET fail " + t); }
+        hudStyle = (styleIdx + 1) + "/" + STYLES.length + " " + STYLE_NAMES[styleIdx];
+        if (styleBtn != null) styleBtn.setText("STYL " + (styleIdx + 1) + "/" + STYLES.length + "\n" + STYLE_NAMES[styleIdx]);
+    }
+    private Button styleBtn;
+    private volatile String hudStyle = "1/" + STYLES.length + " PENCIL";
+
+    @Override protected void onPause() {
+        super.onPause();
+        if (penReader != null) { penReader.shutdown(); penReader = null; }
+        try { EpdController.setDisplayScheme(EpdController.SCHEME_NORMAL); } catch (Throwable ignore) {}
+        stopPen();
+    }
+
+    /** Po powrocie do aplikacji trzeba NA NOWO otworzyc tor pióra - inaczej rysowanie jest martwe. */
+    @Override protected void onResume() {
+        super.onResume();
+        if (surfaceReady) {
+            inited = false;
+            maybeInit();
+        }
+    }
+
+    @Override protected void onDestroy() {
+        stopPen();
+        super.onDestroy();
+    }
+
+    /** Oficjalne zamkniecie toru: bez tego sterownik zostaje w trybie rysowania z ostatnim obrazem. */
+    private void stopPen() {
+        try {
+            if (touchHelper != null) {
+                touchHelper.setRawDrawingEnabled(false);
+                touchHelper.closeRawDrawing();
+                Log.i(TAG, "V9_PEN_CLOSED");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "V9_PEN_CLOSE fail " + t);
+        }
+    }
+
+    private static final boolean USE_EVDEV = true;    // PUSH: rysik czytamy sami, podglad sterownika OFF
+    private static final boolean LIVE_PARTIAL = true;  // ...i jednoczesnie nasza czysta linia do warstwy dla widzow
+    private static final boolean PUSH = true;          // E5: wypychamy NASZE piksele do warstwy odrecznej
+    private boolean pushSession = false;
+
+    /** Po zamknieciu nakladki: twarde odswiezenie regionu kreski (REGAL = mniej migotania niz GC). */
+    private final Runnable pushClean = new Runnable() {
+        @Override public void run() {
+            if (surface != null) surface.cleanStrokeBox();
+        }
+    };
+
+    private final Runnable pushSessionEnd = new Runnable() {
+        @Override public void run() {
+            if (!pushSession) return;
+            pushSession = false;
+            try {
+                EpdController.setScreenHandWritingPenState(surface, 3);
+                EpdController.setScreenHandWritingPenState(surface, 0);
+                EpdController.leaveScribbleMode(surface);
+                Log.i(TAG, "PUSH_SESSION leave");
+            } catch (Throwable t) { Log.w(TAG, "PUSH_SESSION leave fail " + t); }
+            // czyszczenie dopiero PO zamknieciu nakladki (w trakcie jest blokowane)
+            ui.removeCallbacks(pushClean);
+            ui.postDelayed(pushClean, 60);
+        }
+    };
+    private PenReader penReader;
+
+    private final PenReader.Listener penListener = new PenReader.Listener() {
+        @Override public void onDown(float x, float y, float pr) {
+            ui.removeCallbacks(pushSessionEnd);
+            if (PUSH && !pushSession) {
+                try {
+                    // Setup referencyjny E5: hold + stan piora (szybki waveform, podglad rysuje sterownik).
+                    EpdController.setScreenHandWritingPenState(surface, 1);
+                    EpdController.enterScribbleMode(surface);
+                    EpdController.setScreenHandWritingPenState(surface, 2);
+                    pushSession = true;
+                    Log.i(TAG, "PUSH_SESSION enter state=" + EpdController.getPenState());
+                } catch (Throwable t) { Log.w(TAG, "PUSH_SESSION enter fail " + t); }
+            }
+            if (surface != null) surface.begin(x, y);
+        }
+        @Override public void onMove(float x, float y, float pr) {
+            moves++;
+            if (surface != null) surface.move(x, y, pr);
+            // REFERENCJA: w trakcie kreski rysuje podglad sterownika — my tylko zbieramy punkty.
+        }
+        @Override public void onUp(float x, float y, float pr) {
+            tEnd = System.currentTimeMillis();
+            if (surface != null) surface.end(x, y);
+            if (PUSH && surface != null) surface.pushStrokeBox();   // czyste nadpisanie calego obrysu
+            if (PUSH) { ui.removeCallbacks(pushSessionEnd); ui.postDelayed(pushSessionEnd, 30000); }   // REF: podglad trzymany
+        }
+    };
+    private volatile boolean regionOn = false;
+
+    /** TEST: konfiguracja warstwy odrecznej sterownika (styl, szerokosc, kolor). */
+    private void toggleRegion() {
+        Rect r = new Rect(0, 0, Math.max(1, surface.getWidth()), Math.max(1, surface.getHeight()));
+        try {
+            if (!regionOn) {
+                StrokeConfig sc = new StrokeConfig();
+                sc.setStrokeStyle(TouchHelper.STROKE_STYLE_PENCIL);
+                sc.setStrokeWidth(2.2f);
+                sc.setStrokeColor(Color.BLACK);
+                sc.setParams(new float[]{2.2f});
+                EpdController.setScreenHandWritingRegionConfig(r, new StrokeConfig[]{sc});
+                regionOn = true;
+                Log.i(TAG, "REGION_SET ok style=" + sc.getStrokeStyle() + " w=" + sc.getStrokeWidth());
+            } else {
+                EpdController.setScreenHandWritingRegionConfig(r, new StrokeConfig[]{});
+                regionOn = false;
+                Log.i(TAG, "REGION_SET clear");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "REGION_SET fail " + t);
+        }
+    }
+
+    private final Runnable postTick = new Runnable() {
+        @Override public void run() {
+            ui.postDelayed(this, 1000);
+        }
+    };
+
+    private final Runnable hudTick = new Runnable() {
+        @Override public void run() {
+            hud.setText(String.format(Locale.US,
+                    "v16 · STYL: %s\nRUCH %d | LISTY %d | PKT %d\nBEGIN %d END %d (%d ms)",
+                    hudStyle, moves, lists, totalPts, tBegin, tEnd,
+                    (tBegin > 0 && tEnd > 0) ? (tEnd - tBegin) : 0));
+            ui.postDelayed(this, 250);
+        }
+    };
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) maybeInit();
+    }
+
+    private void maybeInit() {
+        if (!surfaceReady || inited) return;
+        inited = true;
+        ui.postDelayed(this::initPen, 300);
+    }
+
+    private void initPen() {
+        try {
+            if (USE_EVDEV) {
+                // Sciezka bez podgladu sprzetowego: czytamy rysik z /dev/input/event5 i rysujemy sami.
+                try {
+                    EpdController.setDisplayScheme(EpdController.SCHEME_SCRIBBLE);
+                    Log.i(TAG, "SCHEME_SCRIBBLE ok");
+                } catch (Throwable t) { Log.w(TAG, "SCHEME_SCRIBBLE fail " + t); }
+                try {
+                    EpdDeviceManager.setUpdateMode(surface, UpdateMode.ANIMATION);
+                    Log.i(TAG, "VIEW_MODE animation ok");
+                } catch (Throwable t) { Log.w(TAG, "VIEW_MODE animation fail " + t); }
+                if (penReader == null || !penReader.isAlive()) {
+                    penReader = new PenReader(penListener, surface.getWidth(), surface.getHeight(), 2480);
+                    penReader.start();
+                }
+                Log.i(TAG, "EVDEV_INIT w=" + surface.getWidth() + " h=" + surface.getHeight());
+                return;
+            }
+            if (touchHelper == null) {
+                touchHelper = TouchHelper.create(surface, TouchHelper.FEATURE_APP_PEN_TOUCH_RENDER, callback);
+            }
+            try {
+                touchHelper.setFilterRepeatMovePoint(true);   // filtr powtarzajacych sie/skokowych punktow digitizera
+                Log.i(TAG, "V12_FILTER ok");
+            } catch (Throwable t) { Log.w(TAG, "V12_FILTER fail " + t); }
+
+            // Reset po poprzednim uruchomieniu (zabity proces nie zdazyl zamknac toru pióra).
+            try {
+                touchHelper.setRawDrawingEnabled(false);
+                touchHelper.closeRawDrawing();
+                Log.i(TAG, "V9_STALE_RESET ok");
+            } catch (Throwable t) { Log.w(TAG, "V9_STALE_RESET fail " + t); }
+            touchHelper.setStrokeWidth(3f);
+            touchHelper.setStrokeColor(Color.BLACK);
+            try { touchHelper.setLimitRect(new Rect(0, 0, surface.getWidth(), surface.getHeight()), Collections.emptyList()); } catch (Throwable ignore) {}
+            touchHelper.openRawDrawing();
+            touchHelper.setStrokeStyle(TouchHelper.STROKE_STYLE_PENCIL);
+            touchHelper.setStrokeWidth(3f);
+            touchHelper.setStrokeColor(Color.BLACK);
+            touchHelper.setRawDrawingRenderEnabled(false);   // wersja, w ktorej PO ODLOZENIU rysika bylo czysto
+            touchHelper.setRawDrawingEnabled(true);
+            try { touchHelper.setSingleRegionMode(); } catch (Throwable ignore) {}
+
+            // TRZY DZWIGNIE: koniec przekazywania zdarzen do widoku, odswiezenie po uniesieniu, cienka kreska.
+            try {
+                touchHelper.setPostInputEvent(false);
+                Log.i(TAG, "LEVER postInputEvent=false ok");
+            } catch (Throwable t) { Log.w(TAG, "LEVER postInputEvent fail " + t); }
+            try {
+                touchHelper.setPenUpRefreshEnabled(true);
+                touchHelper.setPenUpRefreshTimeMs(0);
+                Log.i(TAG, "LEVER penUpRefresh=true ok");
+            } catch (Throwable t) { Log.w(TAG, "LEVER penUpRefresh fail " + t); }
+            try {
+                touchHelper.setStrokeWidth(2.2f);
+                Log.i(TAG, "LEVER width=2.2 ok");
+            } catch (Throwable t) { Log.w(TAG, "LEVER width fail " + t); }
+            // REGION zostaje OFF - wlaczany recznie przyciskiem (wariant C bez kombinowania ze stylem warstwy)
+
+            Log.i(TAG, "V8_INIT created=" + touchHelper.isRawDrawingCreated()
+                    + " in=" + touchHelper.isRawDrawingInputEnabled()
+                    + " rnd=" + touchHelper.isRawDrawingRenderEnabled());
+
+            // Wyczysc duchy po poprzednich uruchomieniach / poprzednich rysunkach.
+            try {
+                EpdController.invalidate(surface, UpdateMode.GC);
+                Log.i(TAG, "V8_GC_CLEAR ok");
+            } catch (Throwable t) { Log.w(TAG, "V8_GC_CLEAR fail " + t); }
+
+            // Glebsze czyszczenie: pelny refresh calej powierzchni (duchy + warstwa pióra).
+            ui.postDelayed(() -> {
+                try {
+                    surface.renderAll();
+                    EpdController.refreshScreen(surface, UpdateMode.GC);
+                    Log.i(TAG, "V9_FULL_CLEAR ok");
+                } catch (Throwable t) { Log.w(TAG, "V9_FULL_CLEAR fail " + t); }
+            }, 400);
+        } catch (Throwable t) {
+            Log.e(TAG, "V8_INIT FAIL", t);
+            hud.setText("V8_INIT FAIL: " + t);
+        }
+    }
+
+    private final RawInputCallback callback = new RawInputCallback() {
+        @Override public void onBeginRawDrawing(boolean b, TouchPoint p) {
+            tBegin = System.currentTimeMillis();
+            try {
+                EpdController.setScreenHandWritingPenState(surface, 1);   // PEN_START
+                EpdController.setScreenHandWritingPenState(surface, 2);   // PEN_DRAWING
+            } catch (Throwable t) { Log.w(TAG, "PENSTATE_START fail " + t); }
+            surface.begin(p.getX(), p.getY());
+            Log.i(TAG, "V8_BEGIN x=" + p.getX() + " y=" + p.getY() + " pr=" + p.getPressure());
+        }
+        @Override public void onEndRawDrawing(boolean b, TouchPoint p) {
+            tEnd = System.currentTimeMillis();
+            // Klucz stanu, ktory chwaliles: zamrazamy podglad sprzetowy, zeby nie zostawal na panelu.
+            try { touchHelper.setRawDrawingEnabled(false); } catch (Throwable ignore) {}
+            surface.end(p.getX(), p.getY());
+            // PEN_PAUSE (3): wg dokumentacji zatrzymuje warstwe pióra bez zostawiania sladow.
+            try {
+                EpdController.setScreenHandWritingPenState(surface, 3);
+                Log.i(TAG, "PENSTATE_PAUSE ok state=" + EpdController.getPenState());
+            } catch (Throwable t) { Log.w(TAG, "PENSTATE_PAUSE fail " + t); }
+            Log.i(TAG, "V10_END ms=" + (tEnd - tBegin));
+            ui.postDelayed(() -> {
+                try { touchHelper.setRawDrawingEnabled(true); } catch (Throwable ignore) {}
+            }, 150);
+        }
+        @Override public void onRawDrawingTouchPointMoveReceived(TouchPoint p) {
+            moves++;
+            surface.move(p.getX(), p.getY(), p.getPressure());
+            if (moves % 200 == 0) Log.i(TAG, "V8_MOVE #" + moves);
+        }
+        @Override public void onRawDrawingTouchPointListReceived(TouchPointList list) {
+            lists++; totalPts += list.size();
+            Log.i(TAG, "V8_LIST #" + lists + " pts=" + list.size());
+        }
+        @Override public void onBeginRawErasing(boolean b, TouchPoint p) { }
+        @Override public void onEndRawErasing(boolean b, TouchPoint p) { }
+        @Override public void onRawErasingTouchPointMoveReceived(TouchPoint p) { }
+        @Override public void onRawErasingTouchPointListReceived(TouchPointList l) { }
+        @Override public void onPenUpRefresh(RectF r) {
+            // SDK zwalnia tu obszar podgladu sprzetowego po uniesieniu rysika.
+            // W tym momencie trzeba pokazac wlasna warstwe dokladnie w tym miejscu.
+            Log.i(TAG, "V8_PENUP_REFRESH " + r);
+            surface.renderAll();
+            if (r != null) {
+                try {
+                    EpdController.invalidate(surface, (int) r.left, (int) r.top,
+                            (int) r.right, (int) r.bottom, UpdateMode.DU);
+                } catch (Throwable ignore) {}
+            }
+        }
+    };
+
+    // ---------- KALIBRACJA GEOMETRII (porownanie warstwy z natywnym widokiem) ----------
+    private static final int[][] CALIB_POS = {{140, 340}, {760, 340}, {140, 1020}, {760, 1020}};
+    private static final int CALIB_S = 240;
+    private CalibView[] calibs = new CalibView[4];
+
+    /** Ten sam, niesymetryczny znak: gamma + przekatna + blok w prawym dolnym rogu. */
+    static void glyph(Canvas c, Paint p, float x, float y, float s, int color) {
+        p.setColor(color);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(s * 0.07f);
+        c.drawLine(x, y, x, y + s, p);                 // pion
+        c.drawLine(x, y, x + s, y, p);                 // poziom
+        c.drawLine(x, y + s, x + s, y, p);             // przekatna
+        p.setStyle(Paint.Style.FILL);
+        c.drawRect(x + s * 0.72f, y + s * 0.72f, x + s, y + s, p);   // blok
+    }
+
+    class CalibView extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        CalibView(Context c) { super(c); }
+        @Override protected void onDraw(Canvas c) {
+            glyph(c, p, 0, 0, Math.min(getWidth(), getHeight()), Color.BLACK);
+        }
+    }
+
+    /**
+     * Czysci ekran i wypycha ten sam znak w CZTERECH roznych przeksztalceniach (v1..v4),
+     * kazdy obok identycznego znaku natywnego. Ten, ktory sie naklada, wygrywa.
+     */
+    private void runCalibration() {
+        if (surface == null) return;
+        surface.calibClear();
+        for (int i = 0; i < 4; i++) {
+            int x = CALIB_POS[i][0], y = CALIB_POS[i][1];
+            surface.calibDraw(x, y, CALIB_S);
+            surface.pushTile(x, y, x + CALIB_S, y + CALIB_S, i + 1);
+            if (calibs[i] != null) { calibs[i].setVisibility(View.VISIBLE); calibs[i].invalidate(); }
+        }
+        Log.i(TAG, "CALIB ok 4 warianty: v1..v4 przy " + CALIB_S + " px");
+    }
+
+    class InkSurface extends SurfaceView implements SurfaceHolder.Callback {
+        private Bitmap buffer;
+        private Canvas bufCanvas;
+        private final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bmpPaint = new Paint();
+        private float lastX = -1, lastY = -1;
+        private boolean active = false;
+        private final Rect strokeBox = new Rect();
+        private final Rect dirtyNow = new Rect();
+        private volatile boolean needPost = false;
+        private float postMsSum = 0f;
+        private float invMsSum = 0f;
+        private float ageSum = 0f;
+        private int ageN = 0;
+        private int postN = 0;
+
+        InkSurface(Context c) {
+            super(c);
+            pen.setColor(Color.BLACK);
+            pen.setStyle(Paint.Style.STROKE);
+            // Stala grubosc = dokladnie tyle, ile rysuje podglad sprzetowy (3 px).
+            // Zmienna grubosc od nacisku powodowala "ducha" obok sprzetowej kreski.
+            pen.setStrokeWidth(3f);
+            pen.setStrokeCap(Paint.Cap.ROUND);
+            pen.setStrokeJoin(Paint.Join.ROUND);
+            getHolder().addCallback(this);
+        }
+
+        @Override public void surfaceCreated(SurfaceHolder h) {
+            buffer = Bitmap.createBitmap(Math.max(1, getWidth()), Math.max(1, getHeight()), Bitmap.Config.ARGB_8888);
+            buffer.eraseColor(Color.WHITE);
+            bufCanvas = new Canvas(buffer);
+            startRenderLoop();
+            renderAll();
+            surfaceReady = true;
+            maybeInit();
+        }
+        @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { renderAll(); }
+        @Override public void surfaceDestroyed(SurfaceHolder h) { stopRenderLoop(); }
+
+        /** Rysuje dwa krzyzyki w znanych miejscach - do kalibracji mapowania. */
+        void showCalibration() {
+            if (buffer == null) return;
+            Canvas c = new Canvas(buffer);
+            c.drawColor(Color.WHITE);
+            Paint mark = new Paint(Paint.ANTI_ALIAS_FLAG);
+            mark.setColor(Color.BLACK);
+            mark.setStrokeWidth(3f);
+            int[][] pts = {{300, 500}, {1500, 2000}};
+            for (int[] p : pts) {
+                c.drawLine(p[0] - 60, p[1], p[0] + 60, p[1], mark);
+                c.drawLine(p[0], p[1] - 60, p[0], p[1] + 60, mark);
+            }
+            renderAll();
+            Log.i(TAG, "CAL_MARKS 300,500 i 1500,2000");
+        }
+
+        void begin(float x, float y) {
+            lastX = x; lastY = y; active = true;
+            strokeBox.set((int) x - 8, (int) y - 8, (int) x + 8, (int) y + 8);
+            dirtyNow.setEmpty();
+        }
+
+        private void grow(float x, float y) {
+            strokeBox.union((int) x - 10, (int) y - 10, (int) x + 10, (int) y + 10);
+        }
+
+        void move(float x, float y, float pr) {
+            if (buffer == null || !active || lastX < 0) { lastX = x; lastY = y; return; }
+            if (Math.abs(x - lastX) < 0.7f && Math.abs(y - lastY) < 0.7f) return;
+            float d = (float) Math.hypot(x - lastX, y - lastY);
+            if (d > 40f) { lastX = x; lastY = y; return; }   // odsiew skokow digitizera (igielki)
+
+            Canvas c = bufCanvas != null ? bufCanvas : new Canvas(buffer);
+            pen.setStrokeWidth(2.6f + 2.2f * Math.max(0f, Math.min(1f, pr)));
+            c.drawLine(lastX, lastY, x, y, pen);
+            grow(lastX, lastY); grow(x, y);
+            synchronized (dirtyNow) {
+                dirtyNow.union((int) Math.min(lastX, x) - 8, (int) Math.min(lastY, y) - 8,
+                               (int) Math.max(lastX, x) + 8, (int) Math.max(lastY, y) + 8);
+            }
+            lastX = x; lastY = y;
+            needPost = true;
+        }
+
+        private Bitmap tileBmp;
+        private Canvas tileCv;
+        private final Paint tilePaint = new Paint();
+        private int pushN = 0;
+        private long lastPushMs = 0;
+        private float pushAgeSum = 0f;
+        private int pushAgeN = 0;
+
+        /** Wypchniecie natychmiast, bez czekania na takt petli (max ~120 razy/s). */
+        void pushNow() {
+            long now = System.currentTimeMillis();
+            if (now - lastPushMs < 22) return;
+            lastPushMs = now;
+            long k = PenReader.lastKernelMs;
+            long age = (k > 0) ? now - k : -1;
+            // MODEL REFERENCYJNY: przyrosty (dirty rect), bez kombinowania z calym obrysem.
+            pushDirty();
+            if (age >= 0 && age < 500) {
+                pushAgeSum += age;
+                pushAgeN++;
+                if (pushAgeN % 40 == 0) {
+                    Log.i(TAG, "PUSH_AGE avg=" + String.format(Locale.US, "%.1f", pushAgeSum / pushAgeN) + "ms n=" + pushAgeN);
+                }
+            }
+        }
+
+        /** Push calego obrysu kreski (bandami, zeby nie przekroczyc limitu 2 MB na kafel). */
+        void pushWholeStroke() {
+            if (buffer == null || strokeBox.isEmpty()) return;
+            Rect r = new Rect(strokeBox);
+            r.inset(-18, -18);
+            if (!r.intersect(0, 0, buffer.getWidth(), buffer.getHeight())) return;
+            if (r.width() * r.height() > 1200000) {           // bardzo dluga kreska: wroc do przyrostow
+                synchronized (dirtyNow) { dirtyNow.union(strokeBox); }
+                pushDirty();
+                return;
+            }
+            int w = r.width();
+            if (w <= 0) return;
+            int step = Math.max(1, 400000 / w);
+            for (int y = r.top; y < r.bottom; y += step) {
+                pushTile(r.left, y, r.right, Math.min(r.bottom, y + step), 1);
+            }
+        }
+
+        private final float[] mapIn = new float[2];
+        private final float[] mapOut = new float[2];
+
+        /** Mapowanie wspolrzednych widok -> panel (tak samo jak w warstwie odrecznej sterownika). */
+        private int[] toEpd(int x, int y) {
+            mapIn[0] = x; mapIn[1] = y;
+            try {
+                com.onyx.android.sdk.device.Device.currentDevice.mapToEpd(surface, mapIn, mapOut);
+                return new int[]{(int) mapOut[0], (int) mapOut[1]};
+            } catch (Throwable t) {
+                return new int[]{x, y};
+            }
+        }
+
+        private boolean mapLogged = false;
+
+        /** E5: wypchniecie NASZYCH pikseli do warstwy odrecznej sterownika (pasami <= ~1,6 MB). */
+        void pushDirty() {
+            if (buffer == null) return;
+            Rect r = new Rect();
+            synchronized (dirtyNow) {
+                if (dirtyNow.isEmpty()) return;
+                r.set(dirtyNow);
+                dirtyNow.setEmpty();
+            }
+            if (!r.intersect(0, 0, buffer.getWidth(), buffer.getHeight())) return;
+            int w = r.width(), h = r.height();
+            if (w <= 0 || h <= 0) return;
+            final int MAXPX = 400000;                      // 400k px * 4 B = 1,6 MB < limit 2 MB
+            int bandH = Math.max(1, MAXPX / w);
+            for (int y = r.top; y < r.bottom; y += bandH) {
+                int bh = Math.min(bandH, r.bottom - y);
+                // Warstwa uzywa ukladu obroconego o 90 stopni: epd_x = view_y + 62, epd_y = 1860 - view_x.
+                // Kafel trzeba obrocic tak samo: u = view_y - y, v = right - view_x.
+                int tw = bh, th = w;                       // po obrocie szerokosc/wysokosc sie zamieniaja
+                if (tileBmp == null || tileBmp.getWidth() != tw || tileBmp.getHeight() != th) {
+                    tileBmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+                    tileCv = new Canvas(tileBmp);
+                } else {
+                    tileCv.drawColor(Color.WHITE, android.graphics.PorterDuff.Mode.SRC);
+                }
+                android.graphics.Matrix m = new android.graphics.Matrix();
+                // Wariant B: bez odbicia — v rosnie z view_x (poprzednio v = right - view_x dawalo lustro).
+                m.setValues(new float[]{0f, 1f, -y, 1f, 0f, (float) -r.left, 0f, 0f, 1f});
+                tileCv.drawBitmap(buffer, m, tilePaint);
+                boolean ok = false;
+                int[] epd = toEpd(r.left, y);              // zaczepienie: lewy gorny rog kafla
+                if (!mapLogged) {
+                    mapLogged = true;
+                    int[] a = toEpd(0, 0), b = toEpd(100, 0), c = toEpd(0, 100);
+                    Log.i(TAG, "MAP_PROBE view(0,0)->" + a[0] + "," + a[1]
+                            + " view(100,0)->" + b[0] + "," + b[1]
+                            + " view(0,100)->" + c[0] + "," + c[1]);
+                }
+                try {
+                    ok = EpdController.drawScreenHandWritingBitmap(tileBmp, new Point(epd[0], epd[1]));
+                } catch (Throwable t) { Log.w(TAG, "PUSH fail " + t); }
+                pushN++;
+                if (pushN % 20 == 0) Log.i(TAG, "PUSH ok=" + ok + " tile=" + tw + "x" + th
+                        + " view=" + r.left + "," + y + " epd=" + epd[0] + "," + epd[1] + " n=" + pushN);
+            }
+        }
+
+        /**
+         * Wypchniecie jednego kafla w wybranym przeksztalceniu (v1..v4) — do kalibracji geometrii.
+         * v1: u=y-t, v=x-l   | v2: u=y-t, v=r-x   | v3: u=b-y, v=x-l   | v4: u=b-y, v=r-x
+         */
+        void pushTile(int l, int t, int r, int b, int variant) {
+            if (buffer == null) return;
+            int w = r - l, h = b - t;
+            if (w <= 0 || h <= 0) return;
+            int tw = h, th = w;                        // po obrocie o 90 stopni
+            Bitmap tb = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+            Canvas tc = new Canvas(tb);
+            android.graphics.Matrix m = new android.graphics.Matrix();
+            int px, py;
+            if (variant == 1) {
+                m.setValues(new float[]{0f, 1f, -t, 1f, 0f, -l, 0f, 0f, 1f});
+                int[] p = toEpd(l, t); px = p[0]; py = p[1];
+            } else if (variant == 2) {
+                m.setValues(new float[]{0f, 1f, -t, -1f, 0f, (float) r, 0f, 0f, 1f});
+                int[] p = toEpd(r, t); px = p[0]; py = p[1];
+            } else if (variant == 3) {
+                m.setValues(new float[]{0f, -1f, (float) b, 1f, 0f, -l, 0f, 0f, 1f});
+                int[] p = toEpd(l, t); px = p[0]; py = p[1];
+            } else {
+                m.setValues(new float[]{0f, -1f, (float) b, -1f, 0f, (float) r, 0f, 0f, 1f});
+                int[] p = toEpd(r, t); px = p[0]; py = p[1];
+            }
+            tc.drawBitmap(buffer, m, tilePaint);
+            boolean ok = false;
+            try { ok = EpdController.drawScreenHandWritingBitmap(tb, new Point(px, py)); }
+            catch (Throwable ex) { Log.w(TAG, "CALIB_PUSH fail " + ex); }
+            Log.i(TAG, "CALIB_PUSH v=" + variant + " ok=" + ok + " tile=" + tw + "x" + th
+                    + " view=" + l + "," + t + " epd=" + px + "," + py);
+        }
+
+        /** Nadpisuje CALY obrys kreski czystymi pikselami — usuwa stemple zostawione przez wypychanie w trakcie. */
+        void pushStrokeBox() {
+            if (buffer == null || strokeBox.isEmpty()) return;
+            Rect r = new Rect(strokeBox);
+            r.inset(-16, -16);
+            if (!r.intersect(0, 0, buffer.getWidth(), buffer.getHeight())) return;
+            int w = r.width();
+            if (w <= 0) return;
+            int step = Math.max(1, 400000 / w);
+            for (int y = r.top; y < r.bottom; y += step) {
+                int y2 = Math.min(r.bottom, y + step);
+                pushTile(r.left, y, r.right, y2, 1);
+            }
+            Log.i(TAG, "PUSH_BOX ok " + r.width() + "x" + r.height());
+        }
+
+        /** Twarde odswiezenie obszaru kreski — kasuje osad (ghosting) po czesciowych wypchnieciach. */
+        void cleanStrokeBox() {
+            if (strokeBox.isEmpty()) return;
+            Rect r = new Rect(strokeBox);
+            r.inset(-24, -24);
+            try {
+                EpdController.refreshScreenRegion(surface, r.left, r.top, r.right, r.bottom, UpdateMode.REGAL);
+                Log.i(TAG, "CLEAN_BOX ok " + r.width() + "x" + r.height());
+            } catch (Throwable t) { Log.w(TAG, "CLEAN_BOX fail " + t); }
+        }
+
+        // ---------- pomocnicze do kalibracji ----------
+        void calibClear() {
+            if (buffer == null) return;
+            Canvas c = bufCanvas != null ? bufCanvas : new Canvas(buffer);
+            c.drawColor(Color.WHITE);
+            synchronized (dirtyNow) { dirtyNow.setEmpty(); }
+            renderAll();
+            try { postPartialAll(); } catch (Throwable ignore) {}
+            try { EpdController.refreshScreen(surface, UpdateMode.GC); } catch (Throwable ignore) {}
+            Log.i(TAG, "CALIB clear");
+        }
+
+        void calibDraw(int x, int y, int s) {
+            if (buffer == null) return;
+            Canvas c = bufCanvas != null ? bufCanvas : new Canvas(buffer);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            glyph(c, p, x, y, s, Color.BLACK);
+            grow(x, y); grow(x + s, y + s);
+        }
+
+        void pushRect(int l, int t, int r, int b) {
+            synchronized (dirtyNow) { dirtyNow.union(l, t, r, b); }
+            pushDirty();
+        }
+
+        /** Opublikowanie calej powierzchni bez ruszania warstwy odrecznej (tlo pod kalibracje). */
+        void postPartialAll() {
+            SurfaceHolder h = getHolder();
+            Canvas cv = null;
+            try { cv = h.lockCanvas(); } catch (Throwable t) { return; }
+            if (cv == null) return;
+            try {
+                if (buffer != null) cv.drawBitmap(buffer, 0, 0, bmpPaint);
+            } finally {
+                try { h.unlockCanvasAndPost(cv); } catch (Throwable ignore) {}
+            }
+        }
+
+        private Thread renderThread;
+        private volatile boolean renderRun = false;
+
+        /** Jeden watek renderujacy w rytmie panelu (~40 kl./s). Nadmiarowe punkty sa scalane, nie kolejkowane. */
+        void startRenderLoop() {
+            if (renderThread != null) return;
+            renderRun = true;
+            renderThread = new Thread(() -> {
+                while (renderRun) {
+                    try { Thread.sleep(PUSH ? 16 : 12); } catch (InterruptedException e) { break; }
+                    if (PUSH) pushDirty();
+                    else if (!dirtyNow.isEmpty()) postPartial();
+                }
+            }, "InkRender");
+            renderThread.start();
+            Log.i(TAG, "RENDER_LOOP start");
+        }
+
+        void stopRenderLoop() {
+            renderRun = false;
+            renderThread = null;
+        }
+
+        /** Publikuje tylko nowo narysowany fragment - wolane z watku UI. */
+        void postPartial() {
+            Rect r;
+            synchronized (dirtyNow) {
+                if (dirtyNow.isEmpty()) return;
+                r = new Rect(dirtyNow);
+                dirtyNow.setEmpty();
+            }
+            SurfaceHolder h = getHolder();
+            long t0 = System.nanoTime();
+            Canvas c = null;
+            try {
+                c = h.lockCanvas(r);
+                if (c != null) c.drawBitmap(buffer, r, r, bmpPaint);
+            } catch (Throwable t) { Log.w(TAG, "postPartial " + t); }
+            finally { if (c != null) { try { h.unlockCanvasAndPost(c); } catch (Throwable ignore) {} } }
+            long tPost = System.nanoTime();
+            // Szybkie odswiezenie dokladnie tego regionu (bez pelnego mrugania).
+            try {
+                EpdController.invalidate(this, r.left, r.top, r.right, r.bottom, UpdateMode.HAND_WRITING_REPAINT_MODE);
+            } catch (Throwable t) {
+                try { EpdController.invalidate(this, r.left, r.top, r.right, r.bottom, UpdateMode.DU); } catch (Throwable ignore) {}
+            }
+            postMsSum += (tPost - t0) / 1000000f; postN++;
+            invMsSum += (System.nanoTime() - tPost) / 1000000f;
+            if (PenReader.lastKernelMs > 0) {
+                ageSum += System.currentTimeMillis() - PenReader.lastKernelMs;
+                ageN++;
+            }
+            if (postN % 60 == 0) {
+                Log.i(TAG, "POST_MS avg=" + String.format("%.1f", postMsSum / postN)
+                        + " INV_MS avg=" + String.format("%.1f", invMsSum / postN)
+                        + " WIEK_TUSZU=" + String.format("%.1f", ageN > 0 ? ageSum / ageN : 0) + "ms"
+                        + " rect=" + r.width() + "x" + r.height());
+                postMsSum = 0; postN = 0; invMsSum = 0; ageSum = 0; ageN = 0;
+            }
+        }
+
+        /** Domkniecie kreski: dorysowuje odcinek do punktu uniesienia rysika i odswieza jej obrys. */
+        void end(float x, float y) {
+            if (buffer != null && active && lastX >= 0) {
+                Canvas c = new Canvas(buffer);
+                c.drawLine(lastX, lastY, x, y, pen);
+                grow(lastX, lastY); grow(x, y);
+            }
+            active = false; lastX = -1; lastY = -1;
+            renderAll();
+            // "Clean Up on Lift": regionalne GU po obrysie kreski (bez mrugania calego ekranu).
+            try {
+                EpdController.invalidate(this, strokeBox.left, strokeBox.top,
+                        strokeBox.right, strokeBox.bottom, UpdateMode.GU);
+                Log.i(TAG, "V15_GU_REGION " + strokeBox);
+            } catch (Throwable t) { Log.w(TAG, "V15_GU_REGION fail " + t); }
+        }
+
+        void renderAll() {
+            SurfaceHolder h = getHolder();
+            Canvas c = null;
+            try {
+                c = h.lockCanvas();
+                if (c != null && buffer != null) c.drawBitmap(buffer, 0, 0, bmpPaint);
+            } catch (Throwable t) { Log.w(TAG, "render " + t); }
+            finally { if (c != null) { try { h.unlockCanvasAndPost(c); } catch (Throwable ignore) {} } }
+        }
+    }
+}

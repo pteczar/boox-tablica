@@ -75,11 +75,11 @@ public class MainActivity extends Activity {
         root.addView(bStyle, bp);
 
         Button bCal = new Button(this);
-        bCal.setText("KAL\n2 krzyżyki");
+        bCal.setText("KAL\n4 offsety");
         FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(300, 220);
         cp.gravity = Gravity.TOP | Gravity.END;
         cp.topMargin = 190; cp.rightMargin = 20;
-        bCal.setOnClickListener(v -> surface.showCalibration());
+        bCal.setOnClickListener(v -> surface.calibOffset());
         root.addView(bCal, cp);
 
         Button bReg = new Button(this);
@@ -481,6 +481,54 @@ public class MainActivity extends Activity {
         private long lastPushMs = 0;
         private float pushAgeSum = 0f;
         private int pushAgeN = 0;
+
+        /** Znak kalibracyjny: pion + poziom + przekatna + wypelniony blok (prawy dolny rog). */
+        private void glyph(Canvas c, Paint p, int x, int y, int s) {
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(5f);
+            c.drawLine(x, y, x, y + s, p);                 // pion
+            c.drawLine(x, y, x + s, y, p);                 // poziom
+            c.drawLine(x, y + s, x + s, y, p);             // przekatna
+            p.setStyle(Paint.Style.FILL);
+            c.drawRect(x + s * 0.72f, y + s * 0.72f, x + s, y + s, p);   // blok
+        }
+
+        /** Kafel BEZ transformacji (jak w referencji), kotwica przesunieta o (dx,dy). */
+        void pushRectAt(int l, int t, int r, int b, int dx, int dy) {
+            if (buffer == null) return;
+            int w = r - l, h = b - t;
+            if (w <= 0 || h <= 0) return;
+            Bitmap tb = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas tc = new Canvas(tb);
+            tc.drawBitmap(buffer, new Rect(l, t, r, b), new Rect(0, 0, w, h), tilePaint);
+            try {
+                EpdController.drawScreenHandWritingBitmap(tb, new Point(l + dx, t + dy));
+            } catch (Throwable e) { Log.w(TAG, "PUSH_AT fail " + e); }
+        }
+
+        /**
+         * Test buga #1: cztery identyczne znaki natywne, kazdy z wypchnieta kopia
+         * przy innym przesunieciu kotwicy. Ten, ktory lezy dokladnie na znaku, wygrywa.
+         */
+        void calibOffset() {
+            if (buffer == null) return;
+            Canvas c = new Canvas(buffer);
+            c.drawColor(Color.WHITE);
+            final int s = 240;
+            final int[][] pos = {{140, 340}, {760, 340}, {140, 1020}, {760, 1020}};
+            final int[][] off = {{0, 0}, {62, 0}, {-62, 0}, {0, 62}};
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setColor(Color.BLACK);
+            for (int i = 0; i < 4; i++) {
+                int l = pos[i][0], t = pos[i][1];
+                glyph(c, p, l, t, s);
+                pushRectAt(l, t, l + s, t + s, off[i][0], off[i][1]);
+                Log.i(TAG, "CALIB_OFF v=" + (i + 1) + " pos=" + l + "," + t
+                        + " off=" + off[i][0] + "," + off[i][1]);
+            }
+            renderAll();
+            Log.i(TAG, "CALIB_OFF ok: 1=(0,0) 2=(+62,0) 3=(-62,0) 4=(0,+62)");
+        }
 
         /** Wypchniecie natychmiast, bez czekania na takt petli (max ~120 razy/s). */
         void pushNow() {

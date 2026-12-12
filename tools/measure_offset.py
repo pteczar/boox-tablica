@@ -18,7 +18,8 @@ def load(path, scale):
     im = Image.open(path).convert("L")
     w, h = im.size
     if scale != 1.0:
-        im = im.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
+        im = im.resize((int(w * scale), int(h * scale)), resample)
     return im
 
 def blobs(im, thresh=90, min_px=400):

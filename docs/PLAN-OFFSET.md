@@ -59,3 +59,16 @@ Do tego zdjęcie ekranu i **pomiar liczbowy**, nie ocena wzrokowa: próg czerni 
 
 ## Regresja
 REF5 jest w tagu git `REF5`. Każda próba idzie na osobnym branchu; jeśli psuje tempo — `git checkout REF5`.
+
+## Konsultacja Gemini (runda 3)
+
+**Przesunięcie 62 px to pasek statusu.** Widok zaczyna się 62 px pod górną krawędzią ekranu; wysyłaliśmy współrzędne widoku jako ekranowe. 62 px ≈ 5,2 mm przy 300 PPI — dokładnie zgłaszane „kilka milimetrów". Treści kafla **nie obracamy** (potwierdzone testami: obrót dawał prostopadłe cięcie).
+
+**Test rozstrzygający — litera „L":** długie ramię pionowe (~300 px) + krótki hak w prawo (~80 px).
+- czyste przesunięcie → kształt identyczny, tylko przesunięty,
+- obrót 90° → długie ramię kładzie się poziomo, hak zmienia kierunek.
+
+**Alternatywna ścieżka (jeśli przesunięcie nie wystarczy): `handwritingRepaint(view, rect)`.** Na ekranie kolorowym ma więcej sensu niż wstrzykiwanie bitmapy: renderuje kreskę w normalnym potoku Androida (poprawne kolory i antyaliasing), a odświeża tylko wąski prostokąt. Kolejność: koniec kreski → wpis do własnej bitmapy z poprawioną kotwicą → `invalidate(dirtyRect)` + `handwritingRepaint` → na końcu zwolnienie warstwy raw-drawing. Przy szybkim pisaniu skumulować prostokąty z debounce 150–300 ms, żeby nie dławić kolejki EPD.
+
+**Wniosek:** najpierw tania próba (offset 62 px, branch `fix/1-anchor-offset`). Jeśli pokrycie nie wyjdzie — przejście na `handwritingRepaint` jako ścieżkę docelową.
+

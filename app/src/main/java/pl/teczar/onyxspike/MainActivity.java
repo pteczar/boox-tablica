@@ -159,6 +159,7 @@ public class MainActivity extends Activity {
     private static final boolean USE_EVDEV = true;    // PUSH: rysik czytamy sami, podglad sterownika OFF
     private static final boolean LIVE_PARTIAL = true;  // ...i jednoczesnie nasza czysta linia do warstwy dla widzow
     private static final boolean PUSH = true;          // E5: wypychamy NASZE piksele do warstwy odrecznej
+    private static final int PUSH_OX = 0, PUSH_OY = 62; // #1: widok zaczyna sie 62 px pod gora ekranu (pasek statusu)
     private boolean pushSession = false;
     private final Runnable pushSessionEnd = new Runnable() {
         @Override public void run() {
@@ -571,7 +572,7 @@ public class MainActivity extends Activity {
                                   new Rect(0, 0, w, bh), tilePaint);
                 boolean ok = false;
                 try {
-                    ok = EpdController.drawScreenHandWritingBitmap(tileBmp, new Point(r.left, y));
+                    ok = EpdController.drawScreenHandWritingBitmap(tileBmp, new Point(r.left + PUSH_OX, y + PUSH_OY));
                 } catch (Throwable t) { Log.w(TAG, "PUSH fail " + t); }
                 pushN++;
                 if (pushN % 20 == 0) Log.i(TAG, "PUSH ok=" + ok + " rect=" + w + "x" + bh + " n=" + pushN);

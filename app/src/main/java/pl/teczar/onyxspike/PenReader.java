@@ -18,14 +18,17 @@ public class PenReader extends Thread {
         void onDown(float x, float y, float pressure);
         void onMove(float x, float y, float pressure);
         void onUp(float x, float y, float pressure);
+        /** Rysik wszedl w zasieg / wyszedl z zasiegu (bez dotyku) — do uzbrojenia sesji z wyprzedzeniem. */
+        void onProximity(boolean near);
     }
 
     private static final String TAG = "ONYXSPIKE";
     private static final String DEV = "/dev/input/event5";
 
     private static final int EV_SYN = 0, EV_KEY = 1, EV_ABS = 3;
-    private static final int ABS_X = 0, ABS_Y = 1, ABS_PRESSURE = 0x18;
-    private static final int BTN_TOOL_PEN = 0x141, BTN_TOUCH = 0x14a;
+    private static final int ABS_X = 0, ABS_Y = 1, ABS_PRESSURE = 0x18, ABS_DISTANCE = 0x19;
+    private static final int BTN_TOOL_BRUSH = 0x142, BTN_TOUCH = 0x14a;
+    private static final int NEAR_IN = 110, NEAR_OUT = 140;   // progi ABS_DISTANCE (0..255)
 
     private final Listener listener;
     private final int viewW, viewH;
@@ -65,8 +68,8 @@ public class PenReader extends Thread {
 
         final byte[] buf = new byte[24];      // struct input_event (arm64)
         final ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
-        int x = 0, y = 0, pr = 0;
-        boolean down = false;
+        int x = 0, y = 0, pr = 0, dist = 255;
+        boolean down = false, near = false;
         int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
 
         try {
@@ -83,7 +86,15 @@ public class PenReader extends Thread {
                     if (code == ABS_X) x = value;
                     else if (code == ABS_Y) y = value;
                     else if (code == ABS_PRESSURE) pr = value;
-                } else if (type == EV_KEY && (code == BTN_TOUCH || code == BTN_TOOL_PEN)) {
+                    else if (code == ABS_DISTANCE) {
+                        dist = value;
+                        if (!near && dist <= NEAR_IN) { near = true; Log.i(TAG, "PROX_IN dist=" + dist); listener.onProximity(true); }
+                        else if (near && dist >= NEAR_OUT) { near = false; Log.i(TAG, "PROX_OUT dist=" + dist); listener.onProximity(false); }
+                    }
+                } else if (type == EV_KEY && code == BTN_TOOL_BRUSH) {
+                    if (value == 1 && !near) { near = true; Log.i(TAG, "PROX_IN brush dist=" + dist); listener.onProximity(true); }
+                    else if (value == 0 && near) { near = false; Log.i(TAG, "PROX_OUT brush dist=" + dist); listener.onProximity(false); }
+                } else if (type == EV_KEY && code == BTN_TOUCH) {
                     if (value == 1 && !down) {
                         down = true;
                         minX = maxX = x; minY = maxY = y;

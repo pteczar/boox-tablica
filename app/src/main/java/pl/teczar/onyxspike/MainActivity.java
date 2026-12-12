@@ -165,7 +165,7 @@ public class MainActivity extends Activity {
     private volatile long tDownNs = 0;
 
     /** #8: sesja odreczna trzymana na stale (jak w natywnych Notes) — zamykana przy onPause. */
-    private static final boolean SESSION_ALWAYS = true;
+    private static final boolean SESSION_ALWAYS = false;   // #8: uzbrajamy na zblizenie rysika (wariant B), nie na stale
 
     /** Uzbrojenie sesji odrecznej + pomiar kosztu (ARM_MS). */
     private boolean armSession(String why) {
@@ -230,9 +230,22 @@ public class MainActivity extends Activity {
                     try { EpdController.setScreenHandWritingPenState(surface, 1); }
                     catch (Throwable t) { Log.w(TAG, "PEN_STATE1 fail " + t); }
                 } else {
+                    // sesja trzymana dopoki rysik jest w zasiegu; wyjscie z zasiegu zamknie ja po 500 ms
+                    try { EpdController.setScreenHandWritingPenState(surface, 1); }
+                    catch (Throwable t) { Log.w(TAG, "PEN_STATE1 fail " + t); }
                     ui.removeCallbacks(pushSessionEnd);
-                    ui.postDelayed(pushSessionEnd, 1200);
+                    ui.postDelayed(pushSessionEnd, 90000);   // watchdog: rysik lezy obok, nie uzbrajaj wiecznie
                 }
+            }
+        }
+        @Override public void onProximity(boolean near) {
+            if (!PUSH) return;
+            if (near) {
+                ui.removeCallbacks(pushSessionEnd);
+                if (!pushSession) armSession("hover");     // uzbrojenie zanim grot dotknie szkla
+            } else {
+                ui.removeCallbacks(pushSessionEnd);
+                ui.postDelayed(pushSessionEnd, 500);       // grace: krotkie uniesienie rysika nie zamyka sesji
             }
         }
     };

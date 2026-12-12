@@ -323,7 +323,12 @@ public class MainActivity extends Activity {
                     penReader.start();
                 }
                 Log.i(TAG, "EVDEV_INIT w=" + surface.getWidth() + " h=" + surface.getHeight());
-                if (PUSH && SESSION_ALWAYS) ui.postDelayed(() -> armSession("init"), 500);   // #8: sesja gotowa zanim dotkniesz
+                if (PUSH && SESSION_ALWAYS) {
+                    ui.postDelayed(() -> {
+                        armSession("init");
+                        ui.postDelayed(() -> { if (surface != null) surface.warmUp(); }, 200);   // #8: rozgrzej panel
+                    }, 500);
+                }
                 return;
             }
             if (touchHelper == null) {
@@ -582,6 +587,29 @@ public class MainActivity extends Activity {
             }
             renderAll();
             Log.i(TAG, "CALIB_OFF ok: 1=(0,0) 2=(+62,0) 3=(-62,0) 4=(0,+62)");
+        }
+
+        /** #8: rozgrzewka zimnego startu — pierwszy cykl warstwy wykonuje sie na pikselach-widmach w rogu. */
+        void warmUp() {
+            if (buffer == null) return;
+            Canvas c = new Canvas(buffer);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setColor(Color.BLACK);
+            p.setStrokeWidth(2f);
+            c.drawLine(3, 3, 9, 9, p);
+            postInvalidate();
+            pushRectAt(0, 0, 16, 16, 0, 0);
+            ui.postDelayed(() -> {
+                if (buffer == null) return;
+                Canvas c2 = new Canvas(buffer);
+                Paint w = new Paint();
+                w.setColor(Color.WHITE);
+                w.setStyle(Paint.Style.FILL);
+                c2.drawRect(0, 0, 16, 16, w);          // czyscimy TYLKO rog, nie rysunki uzytkownika
+                postInvalidate();
+                pushRectAt(0, 0, 16, 16, 0, 0);
+                Log.i(TAG, "WARMUP done");
+            }, 140);
         }
 
         /** Wypchniecie natychmiast, bez czekania na takt petli (max ~120 razy/s). */

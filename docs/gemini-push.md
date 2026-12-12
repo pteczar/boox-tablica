@@ -1,21 +1,21 @@
-**Kluczowa przyczyna „stempli” (błąd macierzy):**
-Twoje `mapToEpd` robi obrót 90° (`epd_y = 1860 - view_x`), ale macierz `[0, 1, -t, 1, 0, -l]` robi odbicie lustrzane (transpozycję bez `-1` dla osi Y). Dodatkowo lewy górny róg kafla w EPD to `Point(t + 62, 1860 - r)`, a nie `1860 - l`. Poprawna macierz dla tego obrotu to `[0, 1, -t, -1, 0, r]`. Przez ten błąd każdy kafel jest odbity i przesunięty, stemplując szrafowanie.
+**Key cause of the "stamps" (matrix error):**
+Your `mapToEpd` performs a 90° rotation (`epd_y = 1860 - view_x`), but the matrix `[0, 1, -t, 1, 0, -l]` performs a mirror reflection (transposition without `-1` for the Y axis). In addition, the top-left corner of the tile in EPD is `Point(t + 62, 1860 - r)`, not `1860 - l`. The correct matrix for this rotation is `[0, 1, -t, -1, 0, r]`. Because of this error every tile is mirrored and shifted, stamping the hatching.
 
-**1. `drawScreenHandWritingBitmap` – dokleja czy zastępuje?**
-Zastępuje (nadpisuje) piksele w docelowym prostokącie bufora sprzętowego (białe tło nadpisze poprzednią treść w tym obszarze). Nie musisz wysyłać całego obrysu kreski, jeśli naprawisz macierz i origin kafla. Nie ma lekkiego API czyszczenia bez artefaktów – fizyczny osad na Kaleido 3 po szybkim nadpisaniu czerni bielą usuwa dopiero pełny przebieg (np. `GC`/`REGAL`) po wyjściu z trybu scribble.
+**1. `drawScreenHandWritingBitmap` – appends or replaces?**
+It replaces (overwrites) the pixels in the target rectangle of the hardware buffer (a white background will overwrite the previous content in that area). You do not need to send the entire stroke outline if you fix the matrix and the tile origin. There is no lightweight API for artifact-free clearing – the physical residue on Kaleido 3 after rapidly overwriting black with white is only removed by a full pass (e.g. `GC`/`REGAL`) after leaving scribble mode.
 
-**2. `UpdateMode.DW` na ekranie kolorowym i łączenie z `GC`:**
-`DW` to szybki tryb 1-bitowy (czarno-biały) – na Kaleido 3 generuje silny osad i psuje kolory. Podczas aktywnego `scribbleMode` ustawienie `setViewDefaultUpdateMode` jest i tak pomijane przez nakładkę sprzętową. Do doczyszczania koloru używaj `UpdateMode.REGAL` (mniej migotania) lub `UpdateMode.GC`. Nie wywołuj `refreshScreenRegion(GC)` w trakcie aktywnego `scribbleMode`, bo nakładka blokuje kompozycję warstwy Androida.
+**2. `UpdateMode.DW` on a colour screen and combining it with `GC`:**
+`DW` is a fast 1-bit (black-and-white) mode – on Kaleido 3 it produces strong residue and spoils colours. While `scribbleMode` is active, `setViewDefaultUpdateMode` is ignored by the hardware overlay anyway. To clean up the colour use `UpdateMode.REGAL` (less flicker) or `UpdateMode.GC`. Do not call `refreshScreenRegion(GC)` while `scribbleMode` is active, because the overlay blocks Android layer composition.
 
 **3. `handwritingRepaint(view, rect)`:**
-Nie wywołuj go po każdym kaflu. `drawScreenHandWritingBitmap` wrzuca dane bezpośrednio do kontrolera EPD. `handwritingRepaint` wymusza synchronizację/przerysowanie z widokiem Androida – wywoływanie go co 22 ms zabije opóźnienie i wywoła migotanie.
+Do not call it after every tile. `drawScreenHandWritingBitmap` pushes data directly into the EPD controller. `handwritingRepaint` forces a synchronisation/redraw against the Android view – calling it every 22 ms will kill latency and cause flicker.
 
-**4. Stany pióra 1/2 a dublowanie kresek:**
-Stan `2` (MOVE) aktywuje sprzętowy potok sterownika. Jeśli nie ograniczyłeś regionu rysika (np. pustym prostokątem w `setScreenHandWritingRegionLimit`), sterownik może dorysowywać własny podgląd. Co ważniejsze: otwarty `scribbleMode` ze stanem `2` blokuje `refreshScreenRegion(GC)` – dlatego śmieci znikają dopiero po 30 s. Do samego pushu bitmap testuj samo `enterScribbleMode` (bez stanu `2`; stan `1` zostaw tylko, jeśli FW 4.3.1 bez niego odrzuca `drawScreenHandWritingBitmap`).
+**4. Pen states 1/2 vs. duplicated strokes:**
+State `2` (MOVE) activates the driver's hardware pipeline. If you have not limited the stylus region (e.g. with an empty rectangle in `setScreenHandWritingRegionLimit`), the driver may draw its own preview on top. More importantly: an open `scribbleMode` with state `2` blocks `refreshScreenRegion(GC)` – that is why the garbage only disappears after 30 s. For the bitmap push alone, test plain `enterScribbleMode` (without state `2`; keep state `1` only if FW 4.3.1 rejects `drawScreenHandWritingBitmap` without it).
 
-**5. Przyczyna trwałego osadu i sekwencja „czysto po odłożeniu”:**
-Osad utrzymuje się przez trzymanie aktywnego `scribbleMode` przez 30 s (blokada `GC`) oraz błędną macierz. Nie czekaj 30 s – zamykaj nakładkę od razu na `pen-up` (otwarcie na `pen-down` jest szybkie):
-1. Wrysuj finalną kreskę na standardowy `Canvas` widoku.
-2. Zamknij nakładkę: `setScreenHandWritingPenState(view, 3)` → `0` → `leaveScribbleMode(view)`.
-3. Wywołaj `view.invalidate(l, t, r, b)`.
-4. W kolejnej klatce (`view.post` / `Choreographer`): `refreshScreenRegion(view, l, t, r, b, UpdateMode.REGAL)` (lub `GC` dla pełnego wyczyszczenia tła).
+**5. Cause of the persistent residue and the "clean after pen-up" sequence:**
+The residue persists because `scribbleMode` is held active for 30 s (the `GC` block) and because of the faulty matrix. Do not wait 30 s – close the overlay immediately on `pen-up` (opening on `pen-down` is fast):
+1. Draw the final stroke onto the view's standard `Canvas`.
+2. Close the overlay: `setScreenHandWritingPenState(view, 3)` → `0` → `leaveScribbleMode(view)`.
+3. Call `view.invalidate(l, t, r, b)`.
+4. In the next frame (`view.post` / `Choreographer`): `refreshScreenRegion(view, l, t, r, b, UpdateMode.REGAL)` (or `GC` for a full background clean-up).

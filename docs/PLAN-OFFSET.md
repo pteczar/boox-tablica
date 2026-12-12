@@ -1,74 +1,74 @@
-# Plan: pokrycie kreski (bug #1)
+# Plan: stroke coverage (bug #1)
 
 ## Problem
-W warstwie odręcznej obok właściwej kreski rysuje się **druga, równoległa**, przesunięta o kilka milimetrów.
-Wszystko inne w modelu REF5 jest dobre: tempo, brak igiełek, brak osadu.
+In the handwriting layer, **a second, parallel** stroke is drawn next to the real one, shifted by a few millimeters.
+Everything else in the REF5 model is good: speed, no needles, no residue.
 
-## Fakty (zmierzone, nie zgadywane)
+## Facts (measured, not guessed)
 
-1. **Pomiar `mapToEpd` z urządzenia** (`EPD_MAP ok=true o=(62.0,1860.0) bx=(0.0,-1.0) cx=(1.0,0.0)`):
+1. **`mapToEpd` measurement from the device** (`EPD_MAP ok=true o=(62.0,1860.0) bx=(0.0,-1.0) cx=(1.0,0.0)`):
    ```
    epd_x = view_y + 62
    epd_y = 1860 − view_x
    ```
-2. **Dokumentacja `ink.md`** (BooxUltimatum, pomiary na NA6C, FW 4.3):
-   - `display-to-screen matrix = [0, −1, 1860; 1, 0, 0]` — czyli **display jest obrócony względem ekranu Androida**,
-   - `drawScreenHandWritingBitmap` wysyła **surowe ARGB** (`copyPixelsToBuffer`) pod `(x, y, w, h)` w układzie display,
-   - pakiet transakcji ma limit **2 MB** (stąd pasy).
-3. **Stan REF5**: kafel wysyłany bez obrotu, kotwica = surowe współrzędne widoku → kopia wychodzi przesunięta.
+2. **`ink.md` documentation** (BooxUltimatum, measurements on NA6C, FW 4.3):
+   - `display-to-screen matrix = [0, −1, 1860; 1, 0, 0]` — that is, **the display is rotated relative to the Android screen**,
+   - `drawScreenHandWritingBitmap` sends **raw ARGB** (`copyPixelsToBuffer`) at `(x, y, w, h)` in display coordinates,
+   - the transaction packet has a **2 MB** limit (hence the strips).
+3. **REF5 state**: the tile is sent without rotation, anchor = raw view coordinates → the copy comes out shifted.
 
-## Hipotezy
+## Hypotheses
 
-| # | Treść | Objaw, jaki daje |
+| # | Statement | Symptom it produces |
 |---|---|---|
-| H1 | czyste przesunięcie (display ≈ screen + offset) | kopia **zawsze** równoległa, także po skosie |
-| H2 | obrót 90° + przesunięcie (display ≠ screen) | kopia równoległa tylko dla kresek poziomych/pionowych; **po skosie widać zmianę kąta** |
-| H3 | odbicie lustrzane + przesunięcie | kopia nachylona przeciwnie, „śmieci" przy dłuższych kreskach |
+| H1 | pure offset (display ≈ screen + offset) | copy **always** parallel, including on a diagonal |
+| H2 | 90° rotation + offset (display ≠ screen) | copy parallel only for horizontal/vertical strokes; **on a diagonal the angle changes** |
+| H3 | mirror reflection + offset | copy tilted the other way, "garbage" on longer strokes |
 
-Zgłoszenie użytkownika („idealnie równolegle o kilka mm") nie rozstrzyga H1/H2, bo pisze się głównie w pionie i poziomie.
+The user's report ("idealnie równolegle o kilka mm" — "perfectly parallel, by a few mm") does not settle H1/H2, because writing is mostly vertical and horizontal.
 
-## Test rozstrzygający (jeden, tani)
+## Decisive test (one, cheap)
 
-Narysować **jedną długą przekątną** przez ekran (np. z `(250, 2050)` do `(1550, 350)`) oraz krótką pionową i poziomą.
-- przekątna **zachowuje kąt** → H1 (wystarczy przesunięcie),
-- przekątna **zmienia kąt** (albo wychodzi prostopadła) → H2 (obrót + przesunięcie),
-- przekątna **nachylona przeciwnie** → H3 (odbicie).
+Draw **one long diagonal** across the screen (e.g. from `(250, 2050)` to `(1550, 350)`) plus a short vertical and a short horizontal one.
+- the diagonal **keeps its angle** → H1 (an offset is enough),
+- the diagonal **changes its angle** (or comes out perpendicular) → H2 (rotation + offset),
+- the diagonal **tilted the other way** → H3 (reflection).
 
-Do tego zdjęcie ekranu i **pomiar liczbowy**, nie ocena wzrokowa: próg czerni → grupowanie pikseli → końce obu linii → `dx`, `dy`, `Δkąt`.
+Plus a screenshot and a **numerical measurement**, not a visual judgement: black threshold → pixel clustering → endpoints of both lines → `dx`, `dy`, `Δangle`.
 
-## Wdrożenie
+## Implementation
 
-1. **Jedno miejsce na transformację.** W `InkSurface` trzy stałe:
+1. **One place for the transformation.** In `InkSurface`, three constants:
    ```java
-   static final int  PUSH_OX = 0, PUSH_OY = 0;      // przesunięcie kotwicy w display
-   static final int  PUSH_ROT = 0;                  // 0=brak, 90, 180, 270 (obrót treści kafla)
-   static final boolean PUSH_MIRROR = false;        // odbicie poziome treści
+   static final int  PUSH_OX = 0, PUSH_OY = 0;      // anchor offset in display
+   static final int  PUSH_ROT = 0;                  // 0=none, 90, 180, 270 (tile content rotation)
+   static final boolean PUSH_MIRROR = false;        // horizontal mirror of the content
    ```
-   `pushDirty()` składa kafel wg tych stałych i wysyła `new Point(l + PUSH_OX, t + PUSH_OY)`.
-2. **Kalibracja 4 przesunięć** (`KAL 4 offsety`, już w appce) → zdjęcie → wartość `PUSH_OX/OY` z pomiaru.
-3. Jeśli wyjdzie H2 — dodatkowo `PUSH_ROT = 90` i kotwica przeliczana z macierzy display:
+   `pushDirty()` assembles the tile according to these constants and sends `new Point(l + PUSH_OX, t + PUSH_OY)`.
+2. **Calibration of 4 offsets** (`KAL 4 offsety`, already in the app) → screenshot → `PUSH_OX/OY` value from the measurement.
+3. If it turns out to be H2 — additionally `PUSH_ROT = 90` and the anchor recomputed from the display matrix:
    ```
-   dla prostokąta (l,t,r,b):  display_x = t + 62,  display_y = 1860 − r
+   for a rectangle (l,t,r,b):  display_x = t + 62,  display_y = 1860 − r
    ```
-4. **Weryfikacja końcowa**: przekątna + pion + poziom, zdjęcie, pomiar `|dx|+|dy| ≤ 2 px` i `Δkąt ≤ 1°`.
+4. **Final verification**: diagonal + vertical + horizontal, screenshot, measurement `|dx|+|dy| ≤ 2 px` and `Δangle ≤ 1°`.
 
-## Kryteria akceptacji
-- jedna kreska (bez kopii) dla pionu, poziomu i przekątnej,
-- tempo z REF5 bez zmian (`PUSH_AGE ≤ 1 ms`, brak narastania opóźnienia),
-- brak osadu po odłożeniu rysika.
+## Acceptance criteria
+- one stroke (no copy) for vertical, horizontal and diagonal,
+- REF5 speed unchanged (`PUSH_AGE ≤ 1 ms`, no latency build-up),
+- no residue after the stylus is lifted.
 
-## Regresja
-REF5 jest w tagu git `REF5`. Każda próba idzie na osobnym branchu; jeśli psuje tempo — `git checkout REF5`.
+## Regression
+REF5 is in the git tag `REF5`. Every attempt goes on a separate branch; if it breaks the speed — `git checkout REF5`.
 
-## Konsultacja Gemini (runda 3)
+## Gemini consultation (round 3)
 
-**Przesunięcie 62 px to pasek statusu.** Widok zaczyna się 62 px pod górną krawędzią ekranu; wysyłaliśmy współrzędne widoku jako ekranowe. 62 px ≈ 5,2 mm przy 300 PPI — dokładnie zgłaszane „kilka milimetrów". Treści kafla **nie obracamy** (potwierdzone testami: obrót dawał prostopadłe cięcie).
+**The 62 px offset is the status bar.** The view starts 62 px below the top edge of the screen; we were sending view coordinates as screen coordinates. 62 px ≈ 5,2 mm at 300 PPI — exactly the reported "a few millimeters". We do **not** rotate the tile content (confirmed by tests: rotation produced a perpendicular cut).
 
-**Test rozstrzygający — litera „L":** długie ramię pionowe (~300 px) + krótki hak w prawo (~80 px).
-- czyste przesunięcie → kształt identyczny, tylko przesunięty,
-- obrót 90° → długie ramię kładzie się poziomo, hak zmienia kierunek.
+**Decisive test — the letter "L":** a long vertical arm (~300 px) + a short hook to the right (~80 px).
+- pure offset → identical shape, only shifted,
+- 90° rotation → the long arm lies horizontally, the hook changes direction.
 
-**Alternatywna ścieżka (jeśli przesunięcie nie wystarczy): `handwritingRepaint(view, rect)`.** Na ekranie kolorowym ma więcej sensu niż wstrzykiwanie bitmapy: renderuje kreskę w normalnym potoku Androida (poprawne kolory i antyaliasing), a odświeża tylko wąski prostokąt. Kolejność: koniec kreski → wpis do własnej bitmapy z poprawioną kotwicą → `invalidate(dirtyRect)` + `handwritingRepaint` → na końcu zwolnienie warstwy raw-drawing. Przy szybkim pisaniu skumulować prostokąty z debounce 150–300 ms, żeby nie dławić kolejki EPD.
+**Alternative path (if the offset is not enough): `handwritingRepaint(view, rect)`.** On a color screen it makes more sense than injecting a bitmap: it renders the stroke through the normal Android pipeline (correct colors and anti-aliasing) and refreshes only a narrow rectangle. Order: end of stroke → write to our own bitmap with the corrected anchor → `invalidate(dirtyRect)` + `handwritingRepaint` → finally release the raw-drawing layer. With fast writing, accumulate the rectangles with a 150–300 ms debounce so as not to choke the EPD queue.
 
-**Wniosek:** najpierw tania próba (offset 62 px, branch `fix/1-anchor-offset`). Jeśli pokrycie nie wyjdzie — przejście na `handwritingRepaint` jako ścieżkę docelową.
+**Conclusion:** first the cheap attempt (62 px offset, branch `fix/1-anchor-offset`). If the coverage does not come out right — switch to `handwritingRepaint` as the target path.
 

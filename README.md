@@ -1,54 +1,67 @@
-# Tablica BOOX
+# BOOX Whiteboard
 
-Żywa tablica do spotkań (Meet / Zoom / Teams / Slack) na tablecie **BOOX Note Air 5C**.
-Rysujesz rysikiem na tablecie — uczestnicy widzą tablicę w udostępnionym oknie przeglądarki.
-Po stronie komputerów **zero instalacji**.
+A live whiteboard for meetings (Meet / Zoom / Teams / Slack) on a **BOOX Note Air 5C** e-ink tablet.
+You write with the stylus; participants see the board in a shared browser window.
+**Zero installation** on their machines.
 
-## Sprzęt i środowisko
+## Hardware and environment
 
-| Element | Wartość |
+| Item | Value |
 |---|---|
-| Tablet | BOOX Note Air 5C, ekran kolorowy (Kaleido 3) |
+| Tablet | BOOX Note Air 5C, colour e-ink (Kaleido 3) |
 | System | Android 15 (SDK 35), firmware 4.3.1 |
-| Panel | 1860 × 2480, rysik Wacom przez `/dev/input/event5` |
+| Panel | 1860 × 2480, Wacom stylus via `/dev/input/event5` |
 | SDK | onyxsdk-pen 1.5.9, onyxsdk-device 1.8.10 |
-| Budowa | Gradle 8.14.3, JDK z Android Studio |
+| Build | Gradle 8.14.3, JDK from Android Studio |
 
-## Architektura (stan REF5)
+## Architecture (state REF7)
 
 ```
-/dev/input/event5 ──► PenReader (wątek) ──► InkSurface (bitmapa ARGB)
-                                                   │
-                                    ┌──────────────┴──────────────┐
-                                    ▼                             ▼
-                          warstwa odręczna sterownika      obrys dla widzów
-                     drawScreenHandWritingBitmap()        (przyszłość: WebSocket)
+/dev/input/event5 ──► PenReader (thread) ──► InkSurface (ARGB bitmap)
+                                                    │
+                                     ┌──────────────┴──────────────┐
+                                     ▼                             ▼
+                           driver handwriting layer      stroke outline for viewers
+                      drawScreenHandWritingBitmap()      (next: WebSocket stream)
 ```
 
-Kluczowe decyzje:
+Key decisions:
 
-- **Rysik czytamy sami** (evdev), nie przez `TouchHelper` — pełna kontrola nad punktami.
-- **Podgląd sterownika zostaje włączony**, a nasze kafle bitmapy idą **razem z nim** w trakcie kreski — to one przykrywają artefakty predykcji („igiełki").
-- Sesja odręczna (`setScreenHandWritingPenState` 1 → `enterScribbleMode` → 2) jest **trzymana** (~30 s / 1200 ms zależnie od wersji), bo jej zamykanie odbiera tempo.
-- Kafel bitmapy wysyłany **bez transformacji** (`drawBitmap(src → dst)`, kotwica `Point(left, top)`) — każda dodana macierz psuła obraz (patrz issues).
+- **We read the stylus ourselves** (evdev), not through `TouchHelper` — full control over the points.
+- **The driver preview stays enabled** and our bitmap tiles are pushed **together with it** during a stroke — the tiles are what cover the prediction artefacts ("needles").
+- The handwriting session (`setScreenHandWritingPenState` 1 → `enterScribbleMode` → 2) is **kept open** with no idle timer, because closing it costs tempo.
+- The tile bitmap is pushed **without any transformation** (`drawBitmap(src → dst)`, anchor `Point(left, top + 62)`) — every added matrix broke the picture (see issues). The 62 px is the status bar: the view starts that far below the top of the screen.
 
-## Znane problemy
+## Known problems
 
-Śledzone jako **GitHub Issues** w tym repo. Najważniejszy otwarty:
+Tracked as **GitHub Issues** in this repo and on the project board:
+<https://github.com/users/pteczar/projects/1>
 
-> **Druga, równoległa linia** — warstwa rysuje kopię naszej kreski przesuniętą o kilka milimetrów obok właściwej.
+## Roadmap
 
-## Wersje
+- **P1** — stream the board to a browser (WebSocket, canvas viewer, QR join): #9, #10, #11
+- **P2** — tools: colours/widths (#12), eraser (#13), undo/redo (#14), pages (#15)
+- **P3** — infinite canvas (#16), sticky notes/arrows/lasso (#17), sharing toggle + laser (#18)
 
-Katalog `versions/` zawiera archiwa wszystkich prób (`MainActivity.<nazwa>.java.txt`), w tym:
+Details: `docs/PLAN-ROADMAP.md`.
 
-- `REF5` — **model referencyjny**: tempo dobre, brak śmieci, jedyny problem to druga linia,
-- `E5-ref` — referencja bez wypychania w trakcie (podgląd rysuje sam),
-- `C` — wariant z hackiem maski (zaakceptowany przez użytkownika jako szybki),
-- `FED-proba` / `FED-hold` — ślepa uliczka (dokumentacja FW 4.3: funkcje stroke nic nie rysują),
-- `GOOD`, `v11`, `v8backup` — wczesne wersje.
+## Documentation language
 
-## Budowa i instalacja
+All documentation and issues in this repository are written in **English**. Polish originals of the
+early research notes are kept under `docs/archive/` for traceability.
+
+
+## Versions
+
+`versions/` holds archives of every attempt (`MainActivity.<name>.java.txt`), including:
+
+- `REF5` / `E5-ref` — early reference: preview draws during the stroke, our bitmap pushed at pen-up,
+- `REF7` — **current accepted state**: 1:1 coverage, persistent session, panel warm-up,
+- `C` — the mask hack variant (accepted earlier for speed),
+- `FED-proba` / `FED-hold` — dead end (FW 4.3 documentation: the stroke API draws nothing),
+- `GOOD`, `v11`, `v8backup` — early versions.
+
+## Build and install
 
 ```bash
 export JAVA_HOME="C:/Program Files/Android/Android Studio/jbr"
@@ -57,11 +70,11 @@ adb -s <serial> install -r app/build/outputs/apk/debug/app-debug.apk
 adb -s <serial> shell am start -n pl.teczar.onyxspike/.MainActivity
 ```
 
-Po restarcie tabletu pakiet bywa wyłączony: `adb shell pm enable pl.teczar.onyxspike`.
+After a tablet reboot the package may be disabled: `adb shell pm enable pl.teczar.onyxspike`.
 
-## Zasady pracy
+## Working rules
 
-1. **Nie ruszamy aplikacji BOOX Notes** ani jej danych.
-2. Jedna zmiana na raz, mierzona. Brak zmian „na wyczucie".
-3. Referencja jest zapisana jako plik i tag git — do niej wracamy, gdy eksperyment psuje tempo.
-4. Wszystko lokalnie, bez chmury i bez roota.
+1. **Never touch the BOOX Notes app** or its data.
+2. One change at a time, measured. No "by feel" changes.
+3. The reference state is committed and tagged — go back to it when an experiment hurts tempo.
+4. Everything local: no cloud, no root.

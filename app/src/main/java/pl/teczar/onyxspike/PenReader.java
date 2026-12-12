@@ -60,8 +60,6 @@ public class PenReader extends Thread {
         try {
             in = new FileInputStream(DEV);
             opened = true;
-            // #8: watek czytajacy rysik na priorytecie display — pierwsze zdarzenie nie czeka za tlem
-            try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY); } catch (Throwable ignore) {}
             Log.i(TAG, "EVDEV_OPEN ok " + DEV);
         } catch (Throwable t) {
             Log.e(TAG, "EVDEV_OPEN fail " + t);

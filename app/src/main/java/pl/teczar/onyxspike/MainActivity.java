@@ -601,12 +601,6 @@ public class MainActivity extends Activity {
             pushRectAt(0, 0, 16, 16, 0, 0);
             ui.postDelayed(() -> {
                 if (buffer == null) return;
-                // rozgrzej rozne rozmiary kafli (alokacja + JIT) zanim dotknie rysik
-                pushRectAt(0, 0, 120, 40, 0, 0);
-                pushRectAt(0, 0, 300, 200, 0, 0);
-            }, 40);
-            ui.postDelayed(() -> {
-                if (buffer == null) return;
                 Canvas c2 = new Canvas(buffer);
                 Paint w = new Paint();
                 w.setColor(Color.WHITE);

@@ -89,11 +89,11 @@ public class PenReader extends Thread {
                     else if (code == ABS_DISTANCE) {
                         dist = value;
                         if (!near && dist <= NEAR_IN) { near = true; Log.i(TAG, "PROX_IN dist=" + dist); listener.onProximity(true); }
-                        else if (near && dist >= NEAR_OUT) { near = false; Log.i(TAG, "PROX_OUT dist=" + dist); listener.onProximity(false); }
+                        else if (near && dist >= NEAR_OUT && !down) { near = false; Log.i(TAG, "PROX_OUT dist=" + dist); listener.onProximity(false); }
                     }
                 } else if (type == EV_KEY && code == BTN_TOOL_BRUSH) {
                     if (value == 1 && !near) { near = true; Log.i(TAG, "PROX_IN brush dist=" + dist); listener.onProximity(true); }
-                    else if (value == 0 && near) { near = false; Log.i(TAG, "PROX_OUT brush dist=" + dist); listener.onProximity(false); }
+                    else if (value == 0 && near && !down) { near = false; Log.i(TAG, "PROX_OUT brush dist=" + dist); listener.onProximity(false); }
                 } else if (type == EV_KEY && code == BTN_TOUCH) {
                     if (value == 1 && !down) {
                         down = true;

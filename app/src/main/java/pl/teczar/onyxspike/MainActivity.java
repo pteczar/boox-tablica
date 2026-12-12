@@ -163,6 +163,7 @@ public class MainActivity extends Activity {
     private static final int PUSH_OX = 0, PUSH_OY = 62; // #1: widok zaczyna sie 62 px pod gora ekranu (pasek statusu)
     private boolean pushSession = false;
     private volatile long tDownNs = 0;
+    private volatile boolean penDownNow = false;
 
     /** #8: sesja odreczna trzymana na stale (jak w natywnych Notes) — zamykana przy onPause. */
     private static final boolean SESSION_ALWAYS = false;   // #8: uzbrajamy na zblizenie rysika (wariant B), nie na stale
@@ -208,6 +209,7 @@ public class MainActivity extends Activity {
     private final PenReader.Listener penListener = new PenReader.Listener() {
         @Override public void onDown(float x, float y, float pr) {
             ui.removeCallbacks(pushSessionEnd);
+            penDownNow = true;
             tDownNs = System.nanoTime();
             if (PUSH && !pushSession) armSession("pen-down");
             if (PUSH && pushSession) {
@@ -223,6 +225,7 @@ public class MainActivity extends Activity {
         }
         @Override public void onUp(float x, float y, float pr) {
             tEnd = System.currentTimeMillis();
+            penDownNow = false;
             if (surface != null) surface.end(x, y);
             if (PUSH && surface != null) surface.pushNow();   // utrwal kreske w warstwie raz, po odlozeniu
             if (PUSH) {
@@ -244,8 +247,9 @@ public class MainActivity extends Activity {
                 ui.removeCallbacks(pushSessionEnd);
                 if (!pushSession) armSession("hover");     // uzbrojenie zanim grot dotknie szkla
             } else {
+                if (penDownNow) return;                    // NIE zamykaj sesji w trakcie pisania (odswiezenie zjada tusz)
                 ui.removeCallbacks(pushSessionEnd);
-                ui.postDelayed(pushSessionEnd, 500);       // grace: krotkie uniesienie rysika nie zamyka sesji
+                ui.postDelayed(pushSessionEnd, 800);       // grace po odlozeniu rysika
             }
         }
     };

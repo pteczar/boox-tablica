@@ -124,6 +124,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        closeSession("pause");
         if (penReader != null) { penReader.shutdown(); penReader = null; }
         try { EpdController.setDisplayScheme(EpdController.SCHEME_NORMAL); } catch (Throwable ignore) {}
         stopPen();
@@ -161,6 +162,35 @@ public class MainActivity extends Activity {
     private static final boolean PUSH = true;          // E5: wypychamy NASZE piksele do warstwy odrecznej
     private static final int PUSH_OX = 0, PUSH_OY = 62; // #1: widok zaczyna sie 62 px pod gora ekranu (pasek statusu)
     private boolean pushSession = false;
+    private volatile long tDownNs = 0;
+
+    /** #8: sesja odreczna trzymana na stale (jak w natywnych Notes) — zamykana przy onPause. */
+    private static final boolean SESSION_ALWAYS = true;
+
+    /** Uzbrojenie sesji odrecznej + pomiar kosztu (ARM_MS). */
+    private boolean armSession(String why) {
+        long t0 = System.nanoTime();
+        try {
+            EpdController.setScreenHandWritingPenState(surface, 1);
+            EpdController.enterScribbleMode(surface);
+            pushSession = true;
+            long ms = (System.nanoTime() - t0) / 1000000L;
+            Log.i(TAG, "ARM_MS why=" + why + " ms=" + ms + " state=" + EpdController.getPenState());
+            return true;
+        } catch (Throwable t) { Log.w(TAG, "ARM fail " + t); return false; }
+    }
+
+    private void closeSession(String why) {
+        if (!pushSession) return;
+        pushSession = false;
+        try {
+            EpdController.setScreenHandWritingPenState(surface, 3);
+            EpdController.setScreenHandWritingPenState(surface, 0);
+            EpdController.leaveScribbleMode(surface);
+            Log.i(TAG, "SESSION leave why=" + why);
+        } catch (Throwable t) { Log.w(TAG, "SESSION leave fail " + t); }
+    }
+
     private final Runnable pushSessionEnd = new Runnable() {
         @Override public void run() {
             if (!pushSession) return;
@@ -178,15 +208,11 @@ public class MainActivity extends Activity {
     private final PenReader.Listener penListener = new PenReader.Listener() {
         @Override public void onDown(float x, float y, float pr) {
             ui.removeCallbacks(pushSessionEnd);
-            if (PUSH && !pushSession) {
-                try {
-                    // Setup referencyjny E5: hold + stan piora (szybki waveform, podglad rysuje sterownik).
-                    EpdController.setScreenHandWritingPenState(surface, 1);
-                    EpdController.enterScribbleMode(surface);
-                    EpdController.setScreenHandWritingPenState(surface, 2);
-                    pushSession = true;
-                    Log.i(TAG, "PUSH_SESSION enter state=" + EpdController.getPenState());
-                } catch (Throwable t) { Log.w(TAG, "PUSH_SESSION enter fail " + t); }
+            tDownNs = System.nanoTime();
+            if (PUSH && !pushSession) armSession("pen-down");
+            if (PUSH && pushSession) {
+                try { EpdController.setScreenHandWritingPenState(surface, 2); }
+                catch (Throwable t) { Log.w(TAG, "PEN_STATE2 fail " + t); }
             }
             if (surface != null) surface.begin(x, y);
         }
@@ -199,7 +225,15 @@ public class MainActivity extends Activity {
             tEnd = System.currentTimeMillis();
             if (surface != null) surface.end(x, y);
             if (PUSH && surface != null) surface.pushNow();   // utrwal kreske w warstwie raz, po odlozeniu
-            if (PUSH) { ui.removeCallbacks(pushSessionEnd); ui.postDelayed(pushSessionEnd, 1200); }
+            if (PUSH) {
+                if (SESSION_ALWAYS) {
+                    try { EpdController.setScreenHandWritingPenState(surface, 1); }
+                    catch (Throwable t) { Log.w(TAG, "PEN_STATE1 fail " + t); }
+                } else {
+                    ui.removeCallbacks(pushSessionEnd);
+                    ui.postDelayed(pushSessionEnd, 1200);
+                }
+            }
         }
     };
     private volatile boolean regionOn = false;
@@ -271,6 +305,7 @@ public class MainActivity extends Activity {
                     penReader.start();
                 }
                 Log.i(TAG, "EVDEV_INIT w=" + surface.getWidth() + " h=" + surface.getHeight());
+                if (PUSH && SESSION_ALWAYS) ui.postDelayed(() -> armSession("init"), 500);   // #8: sesja gotowa zanim dotkniesz
                 return;
             }
             if (touchHelper == null) {
@@ -539,6 +574,11 @@ public class MainActivity extends Activity {
             long k = PenReader.lastKernelMs;
             long age = (k > 0) ? now - k : -1;
             pushDirty();
+            if (tDownNs > 0) {                                  // #8: czas od dotkniecia do pierwszych pikseli
+                long ttfp = (System.nanoTime() - tDownNs) / 1000000L;
+                tDownNs = 0;
+                Log.i(TAG, "TTFP_MS " + ttfp);
+            }
             if (age >= 0 && age < 500) {
                 pushAgeSum += age;
                 pushAgeN++;

@@ -166,7 +166,7 @@ public class MainActivity extends Activity {
     private volatile boolean penDownNow = false;
 
     /** #8: sesja odreczna trzymana na stale (jak w natywnych Notes) — zamykana przy onPause. */
-    private static final boolean SESSION_ALWAYS = false;   // #8: uzbrajamy na zblizenie rysika (wariant B), nie na stale
+    private static final boolean SESSION_ALWAYS = true;    // #8: sesja otwarta bez timera (jak natywne Notes)
 
     /** Uzbrojenie sesji odrecznej + pomiar kosztu (ARM_MS). */
     private boolean armSession(String why) {
@@ -248,6 +248,7 @@ public class MainActivity extends Activity {
                 if (!pushSession) armSession("hover");     // uzbrojenie zanim grot dotknie szkla
             } else {
                 if (penDownNow) return;                    // NIE zamykaj sesji w trakcie pisania (odswiezenie zjada tusz)
+                if (SESSION_ALWAYS) return;                // sesja trzymana bez timera — proximity nic nie zamyka
                 ui.removeCallbacks(pushSessionEnd);
                 ui.postDelayed(pushSessionEnd, 800);       // grace po odlozeniu rysika
             }

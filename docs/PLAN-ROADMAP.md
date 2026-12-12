@@ -1,46 +1,46 @@
-# Plan rozwoju tablicy (stan: 2026-12-12)
+# Roadmap (state: 2026-12-12)
 
-## Co jest zrobione i potwierdzone przez użytkownika
+## Done and confirmed by the user
 
-| Element | Stan |
+| Item | State |
 |---|---|
-| Kreska pokrywa się z podglądem 1:1 | **OK** — przyczyna: kafel kotwiczony we współrzędnych widoku; brakowało 62 px paska statusu |
-| Igiełki (predykcja podglądu) | **OK** — maskowane naszymi kaflami w trakcie kreski |
-| Osad/stemple po wypychaniu | **OK** w stanie bieżącym |
-| Tempo pisania | **OK** |
-| Pierwsza kreska po starcie procesu | **poprawiona** (sesja bez timera + rozgrzewka panelu), resztka opóźnienia = **niskipriorytet**, na koniec |
-| Repo, CI-lite, issue tracker | `github.com/pteczar/boox-tablica` + Project „Tablica BOOX" |
+| Stroke covers the preview 1:1 | **OK** — cause: tile anchored in view coordinates; the missing 62 px is the status bar |
+| Needles (preview prediction) | **OK** — masked by our tiles during the stroke |
+| Residue / stamped dashes | **OK** in the current state |
+| Writing tempo | **OK** |
+| First stroke after process start | **improved** (persistent session + panel warm-up); the remainder is **low priority**, revisit last |
+| Repository, lite CI, issue tracker | `github.com/pteczar/boox-tablica` + project "Tablica BOOX" |
 
-## Priorytety
+## Priorities
 
-### P1 — Tablica u widzów (issue #7)
-Cel: uczestnicy spotkania widzą tablicę w przeglądarce, **zero instalacji**.
-- serwer WebSocket w aplikacji (port lokalny, QR z adresem),
-- strona HTML + `<canvas>`, render wektorowy (punkt po punkcie),
-- protokół: `stroke_start` / `stroke_point` / `stroke_end` / `undo` / `clear` / `page`,
-- punkt odbioru: punkty z `PenReader` (już mamy), wysyłka w partiach co ~16 ms,
-- kryterium: 5 minut pisania bez rozjazdu i bez rosnącego opóźnienia u widza.
+### P1 — The board for viewers (issue #7)
+Goal: meeting participants see the board in a browser, **zero installation**.
+- WebSocket server inside the app (local port, QR with the address),
+- HTML page + `<canvas>` with vector rendering (point by point),
+- protocol: `stroke_start` / `stroke_point` / `stroke_end` / `undo` / `clear` / `page`,
+- point source: `PenReader` (already available), sent in ~16 ms batches,
+- acceptance: 5 minutes of writing with no drift and no growing latency on the viewer.
 
-### P2 — Narzędzia
-- kolory i grubości (paleta, nie 7 stylów systemowych),
-- gumka (cała kreska, potem fragmenty),
-- cofanie/ponawianie,
-- strony (next/prev, numer widoczny u widzów).
+### P2 — Tools
+- colours and widths (own palette, not the seven system stroke styles),
+- eraser (whole stroke first, fragments later),
+- undo / redo,
+- pages (next/prev, page number visible to viewers).
 
-### P3 — Przestrzeń i współpraca
-- nieskończona przestrzeń (pan/zoom, wspólny układ współrzędnych),
-- karteczki, strzałki, lasso,
-- wskaźnik laserowy,
-- włączanie/wyłączanie udostępniania z tabletu.
+### P3 — Space and collaboration
+- infinite canvas (pan/zoom, shared coordinate system),
+- sticky notes, arrows, lasso,
+- laser pointer,
+- sharing on/off from the tablet.
 
-## Decyzje techniczne (obowiązujące)
-1. **Wektory, nie piksele** — źródłem prawdy są punkty z `PenReader`; render na tablecie (warstwa odręczna) i u widza (`canvas`) z tego samego strumienia.
-2. **Sesja odręczna bez timera** — zamykana tylko przy wyjściu z aplikacji.
-3. **Rozgrzewka panelu przy starcie** — jedna, 16×16 px, z wyczyszczeniem rogu.
-4. **Nie ruszać** rzeczy, które działają: brak macierzy na kaflu (tylko offset 62 px), brak czyszczenia w trakcie kreski.
-5. **Jedna zmiana na raz**, osobny branch, pomiar przed/po, revert przez `git revert` (historia decyzji zostaje).
+## Technical decisions (binding)
+1. **Vectors, not pixels** — the source of truth is the point stream from `PenReader`; the tablet renders it into the handwriting layer and the viewer into a `canvas`, both from the same stream.
+2. **Handwriting session without a timer** — closed only when leaving the app.
+3. **One panel warm-up at start** — 16×16 px in a corner, then that corner is cleared.
+4. **Do not touch what works** — no matrix on the tile (offset 62 px only), no cleaning during a stroke.
+5. **One change at a time**, separate branch, measure before/after, revert with `git revert` so the decision history stays.
 
-## Otwarte ryzyka
-- Udostępnianie okna w Meet/Zoom/Teams: trzeba sprawdzić, czy przeglądarka widzów jest wystarczająco płynna przy 38 Hz panelu (na e-inku to nie problem, u widza może być).
-- Rozgrzewka/zimny start zależy od procesu — po restarcie aplikacji pierwsza kreska znowu płaci ten koszt.
-- Panel MOA: 4 doradcy (DeepSeek Pro, Gemini Neon, Gemini Hydrogen, Gemini Flash Lite) + agregator DeepSeek Flash — koszt na turę wyższy, używać do „rozkmin", nie do rutynowych pytań.
+## Open risks
+- Window sharing in Meet/Zoom/Teams: viewers' browser has to stay smooth against a 38 Hz panel refresh — irrelevant on e-ink, possibly relevant for the audience.
+- Warm-up depends on the process: after an app restart the first stroke pays that cost again.
+- MOA panel: 4 advisors (DeepSeek Pro, Gemini Neon, Gemini Hydrogen, Gemini Flash Lite) + DeepSeek Flash aggregator — higher cost per turn, use it for deep analysis, not routine questions.

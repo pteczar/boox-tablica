@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BOOX Whiteboard</title>
+<style>
+  :root { color-scheme: light; }
+  html, body { margin: 0; height: 100%; background: #f4f4f2; font-family: system-ui, sans-serif; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { background: #fff; box-shadow: 0 8px 32px rgba(0,0,0,.12); touch-action: none; }
+  #hud {
+    position: fixed; left: 12px; bottom: 12px; display: flex; gap: 8px; align-items: center;
+    background: rgba(255,255,255,.92); border: 1px solid #ddd; border-radius: 999px;
+    padding: 6px 12px; font-size: 13px; color: #333;
+  }
+  #dot { width: 9px; height: 9px; border-radius: 50%; background: #c33; }
+  #dot.on { background: #2a2; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="board" width="{{W}}" height="{{H}}"></canvas></div>
+<div id="hud"><span id="dot"></span><span id="state">connecting…</span><span id="count">0 strokes</span></div>
+<script>
+(() => {
+  const W = {{W}}, H = {{H}};
+  const cv = document.getElementById('board');
+  const ctx = cv.getContext('2d');
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  function whiteFill() {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, W, H);
+  }
+  whiteFill();
+
+  const dot = document.getElementById('dot');
+  const stateEl = document.getElementById('state');
+  const countEl = document.getElementById('count');
+  let strokes = 0;
+  let current = null;
+
+  function fit() {
+    const s = Math.min(window.innerWidth / W, window.innerHeight / H) * 0.98;
+    cv.style.width = (W * s) + 'px';
+    cv.style.height = (H * s) + 'px';
+  }
+  window.addEventListener('resize', fit);
+  fit();
+
+  function flush() {
+    ctx.drawImage(cv, 0, 0); // no-op keeps context state; real redraw below
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(cv, 0, 0);
+  }
+
+  function redrawAll(list) {
+    ctx.clearRect(0, 0, W, H);
+    for (const st of list) {
+      if (!st.pts || st.pts.length < 2) continue;
+      ctx.strokeStyle = st.c || '#000';
+      ctx.lineWidth = st.w || 3;
+      ctx.beginPath();
+      ctx.moveTo(st.pts[0][0], st.pts[0][1]);
+      for (let i = 1; i < st.pts.length; i++) ctx.lineTo(st.pts[i][0], st.pts[i][1]);
+      ctx.stroke();
+    }
+  }
+
+  const done = [];
+
+  function onEvent(e) {
+    let m;
+    try { m = JSON.parse(e.data); } catch (_) { return; }
+    if (m.t === 'start') {
+      current = { id: m.id, c: m.c, w: m.w, pts: [[m.x, m.y]] };
+      strokes++;
+      countEl.textContent = strokes + ' strokes';
+    } else if (m.t === 'pt' && current && m.id === current.id) {
+      const p = current.pts;
+      const last = p[p.length - 1];
+      if (Math.abs(m.x - last[0]) < 0.3 && Math.abs(m.y - last[1]) < 0.3) return;
+      p.push([m.x, m.y]);
+      ctx.strokeStyle = current.c || '#000';
+      ctx.lineWidth = current.w || 3;
+      ctx.beginPath();
+      ctx.moveTo(last[0], last[1]);
+      ctx.lineTo(m.x, m.y);
+      ctx.stroke();
+    } else if (m.t === 'end' && current && m.id === current.id) {
+      done.push(current);
+      current = null;
+    } else if (m.t === 'clear') {
+      done.length = 0;
+      current = null;
+      strokes = 0;
+      countEl.textContent = '0 strokes';
+      ctx.clearRect(0, 0, W, H);
+      whiteFill();
+    } else if (m.t === 'page') {
+      done.length = 0;
+      current = null;
+      ctx.clearRect(0, 0, W, H);
+    }
+  }
+
+  function connect() {
+    const es = new EventSource('/stream');
+    es.onopen = () => { dot.classList.add('on'); stateEl.textContent = 'live'; };
+    es.onerror = () => { dot.classList.remove('on'); stateEl.textContent = 'reconnecting…'; };
+    es.onmessage = onEvent;
+  }
+  connect();
+
+  // double-click clears the local view only (server state untouched)
+  cv.addEventListener('dblclick', () => { ctx.clearRect(0, 0, W, H); });
+})();
+</script>
+</body>
+</html>

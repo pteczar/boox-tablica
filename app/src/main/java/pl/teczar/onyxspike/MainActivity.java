@@ -125,6 +125,7 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         closeSession("pause");
+        if (board != null) { board.stop(); board = null; }
         if (penReader != null) { penReader.shutdown(); penReader = null; }
         try { EpdController.setDisplayScheme(EpdController.SCHEME_NORMAL); } catch (Throwable ignore) {}
         stopPen();
@@ -205,6 +206,62 @@ public class MainActivity extends Activity {
         }
     };
     private PenReader penReader;
+    private BoardServer board;
+
+    /** P1: starts the HTTP+SSE server that serves the viewer page and streams strokes. */
+    private void startBoard() {
+        if (board != null) return;
+        try {
+            java.io.InputStream is = getAssets().open("viewer.html");
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+            is.close();
+            final String html = bos.toString("UTF-8")
+                    .replace("{{W}}", String.valueOf(surface.getWidth()))
+                    .replace("{{H}}", String.valueOf(surface.getHeight()));
+            board = new BoardServer(8080, () -> html);
+            int p = board.start();
+            Log.i(TAG, "BOARD_URL http://" + localIp() + ":" + p + "/");
+        } catch (Throwable t) {
+            Log.w(TAG, "BOARD_FAIL " + t);
+        }
+    }
+
+    /** Self-test: emits one synthetic stroke through the same path the pen uses. */
+    private void demoStroke() {
+        if (surface == null) return;
+        float cx = surface.getWidth() * 0.5f, cy = surface.getHeight() * 0.35f;
+        float x0 = cx - 300f;
+        surface.begin(x0, cy);
+        if (board != null) board.strokeStart(x0, cy, 0x000000, 3f, 0);
+        for (int i = 1; i <= 120; i++) {
+            float x = x0 + i * 5f;
+            float y = cy + (float) Math.sin(i / 8.0) * 90f;
+            surface.move(x, y, 0.5f);
+            if (board != null) board.strokePoint(x, y, 0.5f);
+        }
+        surface.end(x0 + 600f, cy);
+        if (board != null) board.strokeEnd();
+        Log.i(TAG, "DEMO_STROKE sent points=121");
+    }
+
+    private String localIp() {
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> ifs = java.net.NetworkInterface.getNetworkInterfaces();
+            while (ifs.hasMoreElements()) {
+                java.net.NetworkInterface ni = ifs.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                java.util.Enumeration<java.net.InetAddress> as = ni.getInetAddresses();
+                while (as.hasMoreElements()) {
+                    java.net.InetAddress a = as.nextElement();
+                    if (a instanceof java.net.Inet4Address) return a.getHostAddress();
+                }
+            }
+        } catch (Throwable ignore) { }
+        return "0.0.0.0";
+    }
 
     private final PenReader.Listener penListener = new PenReader.Listener() {
         @Override public void onDown(float x, float y, float pr) {
@@ -217,17 +274,20 @@ public class MainActivity extends Activity {
                 catch (Throwable t) { Log.w(TAG, "PEN_STATE2 fail " + t); }
             }
             if (surface != null) surface.begin(x, y);
+            if (board != null) board.strokeStart(x, y, 0x000000, 3f, 0);   // P1: stream to viewers
         }
         @Override public void onMove(float x, float y, float pr) {
             moves++;
             if (surface != null) surface.move(x, y, pr);
             if (PUSH && surface != null) surface.pushNow();   // REFERENCJA: kafle w trakcie kreski
+            if (board != null) board.strokePoint(x, y, pr);    // P1: stream to viewers
         }
         @Override public void onUp(float x, float y, float pr) {
             tEnd = System.currentTimeMillis();
             penDownNow = false;
             if (surface != null) surface.end(x, y);
             if (PUSH && surface != null) surface.pushNow();   // utrwal kreske w warstwie raz, po odlozeniu
+            if (board != null) board.strokeEnd();              // P1: domknij kreske u widzow
             if (PUSH) {
                 if (SESSION_ALWAYS) {
                     try { EpdController.setScreenHandWritingPenState(surface, 1); }
@@ -323,6 +383,10 @@ public class MainActivity extends Activity {
                     penReader.start();
                 }
                 Log.i(TAG, "EVDEV_INIT w=" + surface.getWidth() + " h=" + surface.getHeight());
+                startBoard();                                        // P1: serwer dla widzow
+                if (getIntent() != null && getIntent().getBooleanExtra("demo", false)) {
+                    ui.postDelayed(this::demoStroke, 3000);          // samotest strumienia bez rysika
+                }
                 if (PUSH && SESSION_ALWAYS) {
                     ui.postDelayed(() -> {
                         armSession("init");

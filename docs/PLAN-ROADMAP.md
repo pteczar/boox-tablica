@@ -13,11 +13,16 @@
 
 ## Priorities
 
-### P1 — The board for viewers (issue #7)
+### P1 — The board for viewers (issue #7) — **MVP delivered**
 Goal: meeting participants see the board in a browser, **zero installation**.
-- WebSocket server inside the app (local port, QR with the address),
+
+Status 2026-12-12: server and viewer merged to `master`. SSE (`/stream`) instead of WebSocket,
+emission is non-blocking from the pen thread (queue + writer thread), page served at `/`.
+Verified end-to-end: 121 points -> 122 events -> canvas bbox `[630,756]-[1230,936]`.
+Remaining: QR join and snapshot on reconnect (#11).
+- HTTP + SSE server inside the app (local port, QR with the address),
 - HTML page + `<canvas>` with vector rendering (point by point),
-- protocol: `stroke_start` / `stroke_point` / `stroke_end` / `undo` / `clear` / `page`,
+- event protocol: `start` / `pt` / `end` / `undo` / `clear` / `page`,
 - point source: `PenReader` (already available), sent in ~16 ms batches,
 - acceptance: 5 minutes of writing with no drift and no growing latency on the viewer.
 

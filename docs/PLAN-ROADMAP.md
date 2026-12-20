@@ -62,3 +62,22 @@ Remaining: QR join and snapshot on reconnect (#11).
 - Window sharing in Meet/Zoom/Teams: viewers' browser has to stay smooth against a 38 Hz panel refresh — irrelevant on e-ink, possibly relevant for the audience.
 - Warm-up depends on the process: after an app restart the first stroke pays that cost again.
 - MOA panel: 4 advisors (DeepSeek Pro, Gemini Neon, Gemini Hydrogen, Gemini Flash Lite) + DeepSeek Flash aggregator — higher cost per turn, use it for deep analysis, not routine questions.
+
+### Multi-user drawing — MoA panel 2 (2026-12-20, `docs/moa-multiuser.md`)
+
+Verdict: the one-POST-per-finished-stroke slice works (verified web -> tablet) but is not enough for the Miro feel.
+Build order:
+
+1. **Tablet ink safety**: drop the localhost SSE `BoardClient`; deliver web strokes in-process into a
+   `ConcurrentLinkedQueue<RemoteCmd>` drained by the thread that owns the Bitmap (2 ms budget, deferred while the
+   pen is down); push remote dirty rects at 10-12 Hz, one Regal cleanup after the stroke ends; <= 4 dirty rects.
+2. **Live protocol**: HTTP/1.1 keep-alive; `POST /api/ev` with batched `s/p/e` (every ~50 ms or 12 points, one
+   in-flight POST per browser); server `seq` + epoch; snapshot includes active strokes and is chunked;
+   per-client bounded SSE queues (disconnect on overflow, never silently drop ink).
+3. **Correctness**: `off` in point batches, cid->id LRU, orphan sweep 10 s, point decimation, caps
+   (2000 pts/stroke, 128 pts/POST, 64 KB body, ~25 POST/s, 20 SSE clients, ~300k points board cap).
+4. **Viewer**: two stacked canvases (committed ink + 60 Hz overlay for preview/cursors); ignore own SSE points by cid.
+5. **Per-author undo + whole-stroke eraser** via `del` tombstones (author may delete own; tablet host any).
+
+Then: named cursors + laser pointer; sticky note/text + highlighter; client-side PNG export.
+Never: CRDT/OT, WebSocket (until WAN), pixel eraser, lasso/transform, shapes/connectors, WebView on tablet.

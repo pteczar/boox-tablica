@@ -653,4 +653,6 @@ Acceptance:
 
 | # | by | change |
 |---|---|---|
-| – | – | (empty — first entry is the first contract deviation) |
+| 1 | A · 2026-12-20 (v14) | Shapes carry their border width on the wire as `"bw"`, not the duplicate `"w"` printed in §3.3 / §5.1 / §8.1: `x,y,w,h` keep `"w"` = bbox width, `"bw"` = border width (default 2, clamp 1…12); arrows keep `"w"` = line width (default 3). A JSON object cannot hold two `"w"` keys, so every shape frame, `GET /api/objects` entry, `board.json` object and the viewer/tablet parsers use `bw`. |
+| 2 | A · 2026-12-20 (v15) | `POST /api/obj {"op":"set"}` on an arrow validates its `attach` ends on **every** set (also when the `attach` key is omitted): an id that is no longer a live note/shape is cleared to `null` and the full `obj set` frame reports the cleaned `attach`. This makes the "later set on an arrow detaches" rule of §4.5 hold even for a stale client that re-sends a dead id. |
+| 3 | A · 2026-12-20 (v15) | A `move` frame's `upd` also carries the final endpoints of every **moved** arrow that has at least one live attach, even when the re-snapped result equals the shifted endpoints, so a multi-selection of an arrow + its attached note gets the authoritative endpoints in the same single frame (§3.1.6). |

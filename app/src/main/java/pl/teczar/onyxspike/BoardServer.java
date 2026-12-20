@@ -54,6 +54,13 @@ import org.json.JSONObject;
  * and GET /api/objects, the persistent "obj" frame (obj add/set/move/z), acceptDel widened to notes
  * and objects, snapshot order notes -> objects -> strokes, WebSink.objMoved()/objectsChanged(),
  * board.json "objects":[...] (schema stays 1, additive key), MAX_OBJECTS 300.
+ * #v15 arrows (design-select-move.md §4 / §9 step 2): add k:arrow validates attach ids (existing
+ * note/shape only, anything else -> null) and snaps attached ends to the bbox border (MARGIN 6);
+ * set on an arrow accepts x1..y2 + attach, re-snaps attached ends, clears any dangling attach id
+ * (the target may have been deleted) and emits a full obj set frame; move emits "upd" with the new
+ * endpoints for every arrow attached to a moved object (moved arrows are shifted by dx,dy and
+ * re-attached); del leaves attached arrows frozen with their dead attach id; attach survives the
+ * snapshot and board.json round-trip.
  * NOTE for the other owners: the design doc prints a duplicate JSON key "w" on shapes (bbox width
  * and border width). A duplicate key cannot survive any JSON parser, so on the wire the bbox width
  * is "w" (x,y,w,h) and the shape border width is "bw" (arrows keep "w" = line width, as specified).
@@ -61,7 +68,7 @@ import org.json.JSONObject;
 public class BoardServer {
     private static final String TAG = "ONYXSPIKE";
     /** Bump whenever assets/viewer.html changes: stale tabs compare it with their own VER and reload. */
-    public static final String UI_VERSION = "v14-20261220-selectmove";
+    public static final String UI_VERSION = "v15-20261220-arrows";
 
     public interface HtmlSource { String html(); }
 
@@ -388,6 +395,15 @@ public class BoardServer {
                 if (path.startsWith("/api/objects")) {
                     writeResponse(o, 200, "OK", "application/json",
                             objectsJson().getBytes(StandardCharsets.UTF_8), keepAlive, "no-store");
+                    if (!keepAlive) break;
+                    continue;
+                }
+
+                // #v15-fix: read-only stroke list for the tablet — after an app restart the persisted
+                // ink (board.json) must show up on the tablet too, not only in the browser snapshot.
+                if (path.startsWith("/api/strokes")) {
+                    writeResponse(o, 200, "OK", "application/json",
+                            strokesJson().getBytes(StandardCharsets.UTF_8), keepAlive, "no-store");
                     if (!keepAlive) break;
                     continue;
                 }
@@ -1154,6 +1170,34 @@ public class BoardServer {
      * objects are emitted in seq order. (Strokes are deliberately NOT in this body — the tablet
      * keeps ink in its own buffer and the design's wire contract has no strokes here.)
      */
+    /** #v15-fix: read-only stroke list for the tablet (persisted ink must show after an app restart). */
+    private String strokesJson() {
+        StringBuilder b = new StringBuilder(1024);
+        synchronized (history) {
+            b.append("{\"seq\":").append(seq).append(",\"strokes\":[");
+            boolean first = true;
+            for (Stroke s : history) {
+                if (s.pts.isEmpty()) continue;
+                if (!first) b.append(',');
+                first = false;
+                b.append("{\"id\":").append(s.id).append(",\"pg\":").append(s.page)
+                        .append(String.format(Locale.US, ",\"c\":\"#%06X\",\"w\":%.1f", s.color & 0xFFFFFF, s.width));
+                if (s.highlighter || s.alpha < 0.999f) {
+                    b.append(String.format(Locale.US, ",\"a\":%.2f,\"hl\":%d", s.alpha, s.highlighter ? 1 : 0));
+                }
+                b.append(",\"pts\":[");
+                for (int i = 0; i < s.pts.size(); i++) {
+                    float[] p = s.pts.get(i);
+                    if (i > 0) b.append(',');
+                    b.append(String.format(Locale.US, "%.1f,%.1f", p[0], p[1]));
+                }
+                b.append("]}");
+            }
+            b.append("]}");
+        }
+        return b.toString();
+    }
+
     private String objectsJson() {
         StringBuilder b = new StringBuilder(512);
         synchronized (history) {
@@ -1529,13 +1573,20 @@ public class BoardServer {
             HashSet<Long> movedSet = new HashSet<>(movedIds);
             for (Obj o : objects) {
                 if (!"arrow".equals(o.k)) continue;
-                boolean hit = movedSet.contains(Long.valueOf(o.id))
+                boolean inMoved = movedSet.contains(Long.valueOf(o.id));
+                boolean hit = inMoved
                         || (o.attachA > 0L && movedSet.contains(Long.valueOf(o.attachA)))
                         || (o.attachB > 0L && movedSet.contains(Long.valueOf(o.attachB)));
                 if (!hit) continue;
+                // #v15: every moved arrow with a live attach reports its final endpoints in upd too,
+                // even when re-snapping lands exactly on the shifted value (the frame then carries
+                // the authoritative endpoints for the whole selection, §3.1.6).
+                boolean liveAttach = (o.attachA > 0L && bboxOfIdLocked(o.attachA) != null)
+                        || (o.attachB > 0L && bboxOfIdLocked(o.attachB) != null);
                 float[] e = arrowEndsLocked(o);
-                if (Math.abs(e[0] - o.x1) > 1e-4f || Math.abs(e[1] - o.y1) > 1e-4f
-                        || Math.abs(e[2] - o.x2) > 1e-4f || Math.abs(e[3] - o.y2) > 1e-4f) {
+                boolean endsChanged = Math.abs(e[0] - o.x1) > 1e-4f || Math.abs(e[1] - o.y1) > 1e-4f
+                        || Math.abs(e[2] - o.x2) > 1e-4f || Math.abs(e[3] - o.y2) > 1e-4f;
+                if (endsChanged || (inMoved && liveAttach)) {
                     o.x1 = e[0]; o.y1 = e[1]; o.x2 = e[2]; o.y2 = e[3];
                     if (upd.length() > 0) upd.append(',');
                     upd.append("{\"id\":").append(o.id).append(",\"x1\":"); num(upd, o.x1);
@@ -1609,9 +1660,11 @@ public class BoardServer {
                 if (hasVal(j, "attach")) {
                     na = parseAttachEnd(j, "a");
                     nb = parseAttachEnd(j, "b");
-                    if (!isAttachTargetLocked(na)) na = 0L;             // never inferred, validated (§3.3)
-                    if (!isAttachTargetLocked(nb)) nb = 0L;
                 }
+                // #v15: validate on every set, not only when "attach" is present: a target deleted
+                // since the last touch leaves a dead id (§4.5) and this set must detach it cleanly.
+                if (!isAttachTargetLocked(na)) na = 0L;                 // never inferred, validated (§3.3)
+                if (!isAttachTargetLocked(nb)) nb = 0L;
                 Obj t = new Obj();
                 t.k = o.k; t.x1 = nx1; t.y1 = ny1; t.x2 = nx2; t.y2 = ny2;
                 t.attachA = na; t.attachB = nb;

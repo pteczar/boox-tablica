@@ -50,6 +50,7 @@
   <button id="toolLaser" title="Laser pointer">&#128309;</button>
   <button id="toolNote" title="Sticky note">&#128221;</button>
   <button id="toolHl" title="Highlighter">&#128396;</button>
+  <button id="toolArrow" title="Arrow (drag A to B)">&#8594;</button>
   <span class="sw on" data-c="#111111" style="background:#111111" title="black"></span>
   <span class="sw" data-c="#d92b2b" style="background:#d92b2b" title="red"></span>
   <span class="sw" data-c="#1b6ef3" style="background:#1b6ef3" title="blue"></span>
@@ -64,7 +65,7 @@
 <script>
 (() => {
   const W = {{W}}, H = {{H}};
-  const VER = 'v14-20261220-selectmove';    // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
+  const VER = 'v15-20261220-arrows';        // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
   const MAX_BATCH = 128, MAX_PTS = 2000, MIN_PX = 1.5;   // pts per upload batch, local stroke point cap, decimation threshold (css px)
   const NOTE_W = 220, NOTE_H = 140;                      // default sticky-note size (world units)
   const NOTE_FONT = '14px system-ui', NOTE_PAD = 8, NOTE_LINE = 18;   // note text metrics (world units)
@@ -232,6 +233,7 @@
 
   // ==== #v14 object layer: select / move / resize / delete (docs/design-select-move.md) ====
   let selDrag = null, marquee = null, spaceHeld = false, moveUniq = 0, flashTimer = 0;
+  let arrowDraft = null, arrowUniq = 0;         // #v15 arrow tool: drag-create state (preview only, never the model)
 
   function r1(v) { return Math.round(v * 10) / 10; }
   function objOf(id) {                          // find an object in any of the three stores
@@ -379,7 +381,8 @@
     for (let i = objects.length - 1; i >= 0; i--) {
       const o = objects[i];
       if (o.k !== 'arrow') continue;
-      if (segDist(wx, wy, o.x1, o.y1, o.x2, o.y2) <= Math.max((o.w || 3) / 2, tol)) return o;
+      const e = effEnds(o);                     // #v15: pick what is drawn (attached/preview ends), as a segment
+      if (segDist(wx, wy, e[0], e[1], e[2], e[3]) <= Math.max((o.w || 3) / 2, tol)) return o;
     }
     for (let i = strokes.length - 1; i >= 0; i--) {
       const st = strokes[i];
@@ -673,7 +676,7 @@
       if (hh) {
         selDrag = { mode: 'resize', pid: e.pointerId, css0: { x: e.clientX, y: e.clientY },
                     lastCss: { x: e.clientX, y: e.clientY }, w0: w, moved: false, preSel,
-                    h: hh.h, id: hh.o.id, o: hh.o, objs: [hh.o], orig: geomSnapshot(hh.o) };
+                    h: hh.h, id: hh.o.id, o: hh.o, objs: [hh.o], orig: geomSnapshot(hh.o), snapId: null };
         return;
       }
     }
@@ -726,9 +729,11 @@
         const fixed = d.h === 'e1' ? [d.orig.x2, d.orig.y2] : [d.orig.x1, d.orig.y1];
         const mv = dragEndPoint(fixed, w[0], w[1], MIN_SHAPE);
         const moved = d.h === 'e1' ? 'a' : 'b';
+        const other = d.h === 'e1' ? 'b' : 'a';
         const attach = d.orig.attach ? { a: d.orig.attach.a, b: d.orig.attach.b } : { a: null, b: null };
         const near = nearBBox(mv[0], mv[1], SNAP());
-        attach[moved] = near ? near.id : null;
+        attach[moved] = (near && near.id !== attach[other]) ? near.id : null;   // other end keeps its attach (§4.7)
+        d.snapId = attach[moved];                // dashed snap outline on #fx (same rule as create)
         o._pv = (d.h === 'e1')
           ? { x1: mv[0], y1: mv[1], x2: d.orig.x2, y2: d.orig.y2, attach }
           : { x1: d.orig.x1, y1: d.orig.y1, x2: mv[0], y2: mv[1], attach };
@@ -743,14 +748,28 @@
     if (!marquee.moved && Math.hypot(e.clientX - marquee.css0.x, e.clientY - marquee.css0.y) >= 3) marquee.moved = true;
     fxDirty();
   }
-  function marqueeHits(x0, y0, x1, y1) {        // §2.4: bbox intersect; arrow endpoint in; stroke point in
+  function segRectHit(x0, y0, x1, y1, ax, ay, bx, by) {   // #v15: segment vs axis-aligned rect (Liang-Barsky)
+    let t0 = 0, t1 = 1;
+    const dx = bx - ax, dy = by - ay;
+    const p = [-dx, dx, -dy, dy];
+    const q = [ax - x0, x1 - ax, ay - y0, y1 - ay];
+    for (let i = 0; i < 4; i++) {
+      if (Math.abs(p[i]) < 1e-9) { if (q[i] < 0) return false; continue; }
+      const r = q[i] / p[i];
+      if (p[i] < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+      else { if (r < t0) return false; if (r < t1) t1 = r; }
+    }
+    return true;
+  }
+  function marqueeHits(x0, y0, x1, y1) {        // §2.4: bbox intersect; arrow endpoint in (or segment across); stroke point in
     const out = [];
     const inR = (px, py) => px >= x0 && px <= x1 && py >= y0 && py <= y1;
     const inter = (bx, by, bw, bh) => bx <= x1 && bx + bw >= x0 && by <= y1 && by + bh >= y0;
     for (const n of notes) if (n.id != null && inter(n.x, n.y, n.w, n.h)) out.push(n.id);
     for (const o of objects) {
       if (o.k === 'arrow') {
-        if (inR(o.x1, o.y1) || inR(o.x2, o.y2)) out.push(o.id);
+        const e = effEnds(o);
+        if (inR(e[0], e[1]) || inR(e[2], e[3]) || segRectHit(x0, y0, x1, y1, e[0], e[1], e[2], e[3])) out.push(o.id);
       } else {
         const b = bboxOf(o);
         if (b && inter(b.x, b.y, b.w, b.h)) out.push(o.id);
@@ -862,6 +881,73 @@
       }
     });
   }
+  // ==== #v15 arrows: drag-create with snap preview (docs/design-select-move.md §4.3) ====
+  function clampBoard(v) { return Math.max(-500, Math.min(8000, v)); }
+  function arrowWidthNow() { return Math.max(1, Math.min(12, r1(3 / cam.s))); }   // 3 css px in world units (§1.6)
+  function snapEndAt(wx, wy) {                  // one arrow end: raw world position + snapped attach target (§4.3)
+    const nb = nearBBox(wx, wy, SNAP());        // SNAP = 24 / min(1, cam.s) world units
+    return { x: wx, y: wy, attach: nb ? nb.id : null };
+  }
+  function arrowDraftEnds() {                   // preview endpoints, snapped through arrowEnds (§4.4)
+    const d = arrowDraft;
+    if (!d) return null;
+    return arrowEnds({ x1: d.a.x, y1: d.a.y, x2: d.b.x, y2: d.b.y,
+                       attach: { a: d.a.attach, b: d.b.attach } }, bboxOfIdArrow);
+  }
+  function snapIdsNow() {                       // bboxes to outline (dashed) on #fx for the live gesture
+    const out = [];
+    if (arrowDraft) {
+      if (arrowDraft.a.attach != null) out.push(arrowDraft.a.attach);
+      if (arrowDraft.b.attach != null) out.push(arrowDraft.b.attach);
+    }
+    if (selDrag && selDrag.mode === 'resize' && selDrag.o && selDrag.o.k === 'arrow' && selDrag.snapId != null)
+      out.push(selDrag.snapId);
+    return out;
+  }
+  function startArrowDown(e) {
+    const w = toWorld(e);
+    arrowDraft = { pid: e.pointerId, css0: { x: e.clientX, y: e.clientY }, lastCss: { x: e.clientX, y: e.clientY },
+                   a: snapEndAt(w[0], w[1]), b: { x: w[0], y: w[1], attach: null } };
+    try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+    fxDirty();
+  }
+  function arrowDraftMove(e) {
+    const d = arrowDraft;
+    if (!d) return;
+    d.lastCss = { x: e.clientX, y: e.clientY };
+    const w = toWorld(e);
+    d.b = snapEndAt(w[0], w[1]);
+    if (d.b.attach != null && d.b.attach === d.a.attach) d.b.attach = null;   // both ends on one bbox = zero length (§4.4)
+    fxDirty();
+  }
+  function cancelArrowDraft() { if (arrowDraft) { arrowDraft = null; fxDirty(); } }
+  function endArrowDraft(e) {
+    const d = arrowDraft;
+    if (!d) return;
+    arrowDraft = null;
+    fxDirty();
+    const travel = Math.hypot(e.clientX - d.css0.x, e.clientY - d.css0.y);
+    if (travel < 12) return;                    // §4.3: a drag shorter than 12 css px creates nothing
+    const ends = arrowEnds({ x1: d.a.x, y1: d.a.y, x2: d.b.x, y2: d.b.y,
+                             attach: { a: d.a.attach, b: d.b.attach } }, bboxOfIdArrow);
+    let x1 = ends[0], y1 = ends[1], x2 = ends[2], y2 = ends[3];
+    if (d.b.attach == null) {                   // free end: board box + min length (server rule, §4.2)
+      const q = dragEndPoint([x1, y1], x2, y2, MIN_SHAPE);
+      x2 = q[0]; y2 = q[1];
+    }
+    if (d.a.attach == null) {
+      if (d.b.attach != null) { const q = dragEndPoint([x2, y2], x1, y1, MIN_SHAPE); x1 = q[0]; y1 = q[1]; }
+      else { x1 = clampBoard(x1); y1 = clampBoard(y1); }
+    }
+    const attach = { a: d.a.attach != null ? d.a.attach : null, b: d.b.attach != null ? d.b.attach : null };
+    const w = arrowWidthNow();
+    const cid = 'a' + uid + ':' + (++arrowUniq);
+    postObj({ op: 'add', k: 'arrow', pg: 0, x1: r1(x1), y1: r1(y1), x2: r1(x2), y2: r1(y2),
+              c: drawColor, w, attach, cid }).then(res => {
+      if (res && res.ok !== false && res.id != null) pushUndo({ t: 'add', id: +res.id });
+      else { render(); flashState('arrow failed'); }
+    });
+  }
   function endSelDrag(e) {                      // pointerup for an in-flight move/resize drag
     const d = selDrag;
     if (!d) return;
@@ -969,27 +1055,27 @@
     ctx.strokeStyle = c; ctx.lineWidth = lw; ctx.stroke();
     ctx.restore();
   }
-  function drawArrow(o) {                       // line + filled head at (x2,y2) (doc §4.6)
-    const e = effEnds(o);
-    const x1 = e[0], y1 = e[1], x2 = e[2], y2 = e[3];
-    const w = Math.max(o.w != null ? o.w : 3, 0.9 / cam.s);
-    const c = o.c || '#111111';
-    ctx.save();
-    ctx.strokeStyle = c; ctx.fillStyle = c; ctx.lineWidth = w; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  function strokeArrow(c, x1, y1, x2, y2, w, color) {   // #v15: line + filled head at (x2,y2) (doc §4.6)
+    c.save();
+    c.strokeStyle = color; c.fillStyle = color; c.lineWidth = w; c.lineCap = 'round'; c.lineJoin = 'round';
+    c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
     const dx = x2 - x1, dy = y2 - y1, L = Math.hypot(dx, dy);
     if (L > 1e-3) {
       const ux = dx / L, uy = dy / L;
       const hl = Math.min(10 + 2 * w, 0.45 * L), hw = Math.min(5 + w, 0.45 * L);
       const bx = x2 - ux * hl, by = y2 - uy * hl;
       const px = -uy, py = ux;
-      ctx.beginPath();
-      ctx.moveTo(x2, y2);
-      ctx.lineTo(bx + px * hw, by + py * hw);
-      ctx.lineTo(bx - px * hw, by - py * hw);
-      ctx.closePath(); ctx.fill();
+      c.beginPath();
+      c.moveTo(x2, y2);
+      c.lineTo(bx + px * hw, by + py * hw);
+      c.lineTo(bx - px * hw, by - py * hw);
+      c.closePath(); c.fill();
     }
-    ctx.restore();
+    c.restore();
+  }
+  function drawArrow(o) {                       // on #board, between shapes and ink (§1.5)
+    const e = effEnds(o);
+    strokeArrow(ctx, e[0], e[1], e[2], e[3], Math.max(o.w != null ? o.w : 3, 0.9 / cam.s), o.c || '#111111');
   }
   function drawSelection() {                    // overlay on #board, after all ink (doc §2.6)
     if (!sel.size) return;
@@ -1063,6 +1149,7 @@
   const toolLaser = document.getElementById('toolLaser');
   const toolNote = document.getElementById('toolNote');
   const toolHl = document.getElementById('toolHl');
+  const toolArrow = document.getElementById('toolArrow');
   let tool = 'pan', drawColor = '#111111';
   const localByCid = new Map();
   const myIds = [];                            // stack of server ids of strokes THIS browser created (undo)
@@ -1071,6 +1158,7 @@
 
   function setTool(t) {
     if (selDrag || marquee) cancelSelGesture(true);   // switching tool closes any selection drag / marquee
+    if (arrowDraft) cancelArrowDraft();               // #v15: and any arrow rubber-band
     if (noteEdit) commitNoteEditor();          // switching tools closes an open note editor
     tool = t;
     toolPan.classList.toggle('on', t === 'pan');
@@ -1080,7 +1168,8 @@
     toolLaser.classList.toggle('on', t === 'laser');
     toolNote.classList.toggle('on', t === 'note');
     toolHl.classList.toggle('on', t === 'hl');
-    cv.style.cursor = (t === 'draw' || t === 'laser' || t === 'hl' || t === 'note') ? 'crosshair'
+    toolArrow.classList.toggle('on', t === 'arrow');
+    cv.style.cursor = (t === 'draw' || t === 'laser' || t === 'hl' || t === 'note' || t === 'arrow') ? 'crosshair'
       : (t === 'erase' ? 'pointer' : (t === 'sel' ? 'default' : 'grab'));
   }
   toolPan.addEventListener('click', () => setTool('pan'));
@@ -1089,6 +1178,7 @@
   toolSel.addEventListener('click', () => setTool('sel'));
   toolLaser.addEventListener('click', () => setTool('laser'));
   toolHl.addEventListener('click', () => setTool('hl'));
+  toolArrow.addEventListener('click', () => setTool('arrow'));   // #v15 arrow tool: drag A -> B creates one
   toolNote.addEventListener('click', () => {    // note tool: create a note right away at the last click / viewport centre
     setTool('note');
     const at = lastClick || [(vw / 2 - cam.tx) / cam.s, (vh / 2 - cam.ty) / cam.s];
@@ -1362,7 +1452,7 @@
         postObj(setBodyFromGeom(e.id, e.k, e.prev));
         return;
       }
-      if (e.t === 'add') { sendDel([e.id], uid); return; }
+      if (e.t === 'add') { if (!objOf(e.id)) continue; sendDel([e.id], uid); return; }
       if (e.t === 'del') { flashState('delete not undoable'); return; }
     }
   }
@@ -1517,6 +1607,31 @@
       fctx.strokeRect(rx, ry, rw2, rh2);
       live = true;
     }
+    const snaps = snapIdsNow();                   // #v15: arrow rubber-band + dashed snap outline (world coords)
+    if (arrowDraft || snaps.length) {
+      fctx.setTransform(dpr * cam.s, 0, 0, dpr * cam.s, dpr * cam.tx, dpr * cam.ty);
+      fctx.globalAlpha = 1; fctx.globalCompositeOperation = 'source-over';
+      if (arrowDraft) {
+        const e = arrowDraftEnds();
+        if (e) strokeArrow(fctx, e[0], e[1], e[2], e[3], Math.max(arrowWidthNow(), 0.9 / cam.s), drawColor);
+      }
+      if (snaps.length) {
+        const inflate = 2 / cam.s;
+        fctx.save();
+        fctx.globalAlpha = 1;
+        fctx.strokeStyle = '#1B6EF3';
+        fctx.lineWidth = 2 / cam.s;
+        if (fctx.setLineDash) fctx.setLineDash([7 / cam.s, 5 / cam.s]);
+        for (const id of snaps) {
+          const b = bboxOfIdArrow(id);
+          if (!b) continue;
+          fctx.strokeRect(b.x - inflate, b.y - inflate, b.w + 2 * inflate, b.h + 2 * inflate);
+        }
+        fctx.restore();
+      }
+      fctx.setTransform(dpr, 0, 0, dpr, 0, 0);  // back to css px for the next overlay pass
+      live = true;
+    }
     if (live) fxDirty();                       // keep ticking while cursors / trails / live hl exist
   }
 
@@ -1562,6 +1677,10 @@
         startSelDown(e);
         return;
       }
+    }
+    if (tool === 'arrow' && !spaceHeld) {      // #v15 arrow tool: drag A -> B (preview on #fx, one add on release)
+      if (arrowDraft) cancelArrowDraft();      // second finger: cancel the draft and fall through to pinch/pan
+      else if (ptrs.size === 0) { startArrowDown(e); return; }
     }
     if (tool === 'erase') {
       erasing = true;
@@ -1622,6 +1741,7 @@
     }
     if (selDrag && e.pointerId === selDrag.pid) { selDragMove(e); return; }   // #v14
     if (marquee && e.pointerId === marquee.pid) { marqueeMove(e); return; }   // #v14
+    if (arrowDraft && e.pointerId === arrowDraft.pid) { arrowDraftMove(e); return; }   // #v15
     if (erasing) { eraseAt(e); return; }
     if (drawing && e.pointerId === drawing.pointerId) {
       const w = toWorld(e);
@@ -1665,6 +1785,7 @@
     if (laserDown && e.pointerId === laserDown.id) { laserDown = null; fxDirty(); return; }
     if (selDrag && e.pointerId === selDrag.pid) { endSelDrag(e); return; }    // #v14
     if (marquee && e.pointerId === marquee.pid) { endMarquee(e); return; }    // #v14
+    if (arrowDraft && e.pointerId === arrowDraft.pid) { endArrowDraft(e); return; }   // #v15
     if (erasing) { erasing = false; return; }
     if (drawing && e.pointerId === drawing.pointerId) {
       const st = drawing.st;
@@ -1678,12 +1799,19 @@
     pinch = ptrs.size >= 2 ? pinchState() : null;
   }
   cv.addEventListener('pointerup', pointerEnd);
-  cv.addEventListener('pointercancel', pointerEnd);
-  cv.addEventListener('lostpointercapture', pointerEnd);
+  cv.addEventListener('pointercancel', e => {      // #v15: a cancelled gesture never creates an arrow
+    if (arrowDraft && e.pointerId === arrowDraft.pid) cancelArrowDraft();
+    pointerEnd(e);
+  });
+  cv.addEventListener('lostpointercapture', e => {
+    if (arrowDraft && e.pointerId === arrowDraft.pid) cancelArrowDraft();
+    pointerEnd(e);
+  });
 
   cv.addEventListener('wheel', e => {
     e.preventDefault();
     if (selDrag || marquee) cancelSelGesture(true);   // wheel closes any drag / marquee (§2.5)
+    if (arrowDraft) cancelArrowDraft();               // #v15
     if (noteEdit) commitNoteEditor();
     zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015));
     detachIfNeeded(); render();
@@ -1704,6 +1832,7 @@
       return;
     }
     if (e.key === 'Escape') {
+      if (arrowDraft) { cancelArrowDraft(); return; }
       if (selDrag || marquee) { cancelSelGesture(true); return; }
       if (sel.size) { sel.clear(); render(); }
       return;
@@ -1750,6 +1879,7 @@
     pendingSets.clear();
     appliedObjSeqs.clear();
     selDrag = null; marquee = null;
+    arrowDraft = null;                           // #v15: no rubber-band survives a snapshot reset
     closeNoteEditor();
     seen.clear();
     byId.clear();

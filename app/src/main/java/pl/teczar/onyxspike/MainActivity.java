@@ -6,6 +6,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Point;
@@ -17,6 +18,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
@@ -400,6 +402,16 @@ public class MainActivity extends Activity {
             boardPort = p;
             Log.i(TAG, "BOARD_URL http://" + localIp() + ":" + p + "/");
             if (surface != null) surface.notifyView();            // #16: widzowie startuja z widokiem tabletu
+            // #v15-fix: restore the tablet camera after a restart (it always started at 1:1 top-left,
+            // so persisted ink drawn at another zoom appeared off-screen).
+            try {
+                android.content.SharedPreferences cp = getSharedPreferences("cam", MODE_PRIVATE);
+                if (cp.contains("s")) {
+                    final float cs = cp.getFloat("s", 1f), cx = cp.getFloat("x", 0f), cy = cp.getFloat("y", 0f);
+                    ui.postDelayed(() -> { if (surface != null) surface.setCamera(cs, cx, cy); }, 500);
+                }
+            } catch (Throwable t) { Log.w(TAG, "CAMLOAD fail " + t); }
+            if (surface != null) surface.loadInkFromServer();     // #v15-fix: persisted ink on the tablet
             board.setWebSink(new BoardServer.WebSink() {          // #27: in-process queue, no localhost SSE loop
                 @Override public void start(long id, float x, float y, int color, float w) {
                     if (surface != null) surface.qStart(id, x, y, color, w);
@@ -639,6 +651,9 @@ public class MainActivity extends Activity {
                 }
                 if (getIntent() != null && getIntent().getBooleanExtra("zoomtest", false)) {
                     ui.postDelayed(() -> { if (surface != null) surface.setCamera(0.5f, 700f, 500f); }, 6000);
+                }
+                if (getIntent() != null && getIntent().getBooleanExtra("pantest", false)) {
+                    ui.postDelayed(() -> { if (surface != null) surface.syntheticPan(); }, 6000);
                 }
                 if (PUSH && SESSION_ALWAYS) {
                     ui.postDelayed(() -> {
@@ -1128,7 +1143,7 @@ public class MainActivity extends Activity {
                                 pendingFull = false; pendingRect = null;
                             }
                         }
-                        if (df) { repaintWorld(); pushDirty(); }
+                        if (df || camDirty) { camDirty = false; repaintWorld(); pushDirty(); }
                         else if (dr != null) repaintRect(dr);
                         // v14 §7.6: a move POST failed or its echo never arrived -> drop the preview offset
                         if (moveFailFlag) { moveFailFlag = false; selMoveEnded(false); }
@@ -1137,9 +1152,13 @@ public class MainActivity extends Activity {
                         // v14: a committed resize preview is dropped once the mirror refreshed (or after 1.5 s)
                         if (prevCommitted && sdMode == SD_NONE
                                 && (modelVersion != prevModelVer || System.currentTimeMillis() - prevCommitMs > 1500L)) {
-                            boolean stale = (modelVersion == prevModelVer);
-                            prevCommitted = false; prevGeomActive = false; prevGeomId = 0L;
-                            if (stale) repaintIdsUnionScreen(selSnapshot());
+                            // v15: measure the region while the preview override is still active - clearing
+                            // prevGeomActive first hid stale preview pixels outside the model bbox. The union
+                            // (model + preview, attach resolved) is repainted in both cases, so dropping the
+                            // override can never leave a ghost behind.
+                            Rect unionR = idsUnionScreenRect(selSnapshot());
+                            prevCommitted = false; prevGeomActive = false; prevGeomId = 0L; pgSnapId = 0L;
+                            if (unionR != null && !unionR.isEmpty()) repaintRect(unionR);
                         }
                     }
                     if (PUSH) pushDirty();
@@ -1608,6 +1627,8 @@ public class MainActivity extends Activity {
         static final float SEL_TAP_PX = 6f;            // §7.5: pen travel below this is a tap, not a drag
         static final float SEL_MIN_REPAINT_PX = 4f;    // §7.6: preview repaint only after >= 4 screen px
         static final long SEL_DRAG_MS = 160L;          // §0.4 DRAG_HZ = 6 (160 ms)
+        static final float SEL_SNAP_PX = 24f;          // §0.4 SNAP = 24 / min(1, camScale) world units
+        static final float SEL_ARROW_MIN = 20f;        // §8.5: arrow length >= MIN_SHAPE (server 400 below)
         static final int SEL_COLOR = 0xFF1B6EF3;       // #1B6EF3 outline / handles
         static final String UID_TABLET = "tablet";     // uid for tablet-originated /api/obj and /api/del
         static final int SD_NONE = 0, SD_MOVE = 1, SD_MARQUEE = 2, SD_HANDLE = 3;
@@ -1637,6 +1658,10 @@ public class MainActivity extends Activity {
         private volatile long prevGeomId = 0L;
         private float pgX, pgY, pgW, pgH, pgX1, pgY1, pgX2, pgY2;
         private int pgRev = 0;
+        // v15 §4.7: preview attach of the arrow end being dragged and the bbox it snapped to (0 = none).
+        // Written by the pen thread, read by the draw pass; live only while prevGeomActive (same id).
+        private long pgAttA = 0L, pgAttB = 0L;
+        private volatile long pgSnapId = 0L;
         private volatile boolean prevCommitted = false;
         private long prevModelVer = 0L;
         private long prevCommitMs = 0L;
@@ -1824,18 +1849,10 @@ public class MainActivity extends Activity {
             if (os != null) for (Obj o : os) {
                 if (o == null || o.id != id) continue;
                 if ("arrow".equals(o.k)) {
-                    float x1 = o.x1, y1 = o.y1, x2 = o.x2, y2 = o.y2;
-                    if (preview && prevGeomActive && prevGeomId == id) { x1 = pgX1; y1 = pgY1; x2 = pgX2; y2 = pgY2; }
-                    else if (preview && isMovingId(id)) { x1 += dragDx; y1 += dragDy; x2 += dragDx; y2 += dragDy; }
-                    if (o.attachA != 0 || o.attachB != 0) {
-                        float[] bA = new float[4], bB = new float[4];
-                        boolean ha = o.attachA != 0 && bboxOfAttachTarget(o.attachA, preview, bA);
-                        boolean hb = o.attachB != 0 && bboxOfAttachTarget(o.attachB, preview, bB);
-                        float[] e = arrowEnds(x1, y1, x2, y2, ha ? bA : null, hb ? bB : null);
-                        x1 = e[0]; y1 = e[1]; x2 = e[2]; y2 = e[3];
-                    }
-                    box[0] = Math.min(x1, x2); box[1] = Math.min(y1, y2);
-                    box[2] = Math.max(x1, x2); box[3] = Math.max(y1, y2);
+                    float[] e = new float[4];                       // v15: preview + attach resolved (§4.4)
+                    arrowEndsOf(o, preview, e);
+                    box[0] = Math.min(e[0], e[2]); box[1] = Math.min(e[1], e[3]);
+                    box[2] = Math.max(e[0], e[2]); box[3] = Math.max(e[1], e[3]);
                     return true;
                 }
                 float x = o.x, y = o.y, w = o.w, h = o.h;
@@ -1932,6 +1949,74 @@ public class MainActivity extends Activity {
             return (float) Math.hypot(px - qx, py - qy);
         }
 
+        /**
+         * v15 §4.4: the visible endpoints of an arrow - model geometry (or the active preview) with the
+         * attach rules applied. Drawing, hit-test, handle placement and the previews all go through this,
+         * so they can never disagree. preview=true honours the move offset and the endpoint-drag preview
+         * (pg* geometry + pgAtt* attach + pgSnapId target).
+         */
+        private void arrowEndsOf(Obj o, boolean preview, float[] out) {
+            float x1 = o.x1, y1 = o.y1, x2 = o.x2, y2 = o.y2;
+            long aA = o.attachA, aB = o.attachB;
+            if (preview && prevGeomActive && prevGeomId == o.id) {
+                x1 = pgX1; y1 = pgY1; x2 = pgX2; y2 = pgY2; aA = pgAttA; aB = pgAttB;
+            } else if (preview && isMovingId(o.id)) {
+                x1 += dragDx; y1 += dragDy; x2 += dragDx; y2 += dragDy;
+            }
+            if (aA == 0L && aB == 0L) { out[0] = x1; out[1] = y1; out[2] = x2; out[3] = y2; return; }
+            float[] bA = new float[4], bB = new float[4];
+            boolean ha = aA != 0L && bboxOfAttachTarget(aA, preview, bA);
+            boolean hb = aB != 0L && bboxOfAttachTarget(aB, preview, bB);
+            float[] e = arrowEnds(x1, y1, x2, y2, ha ? bA : null, hb ? bB : null);
+            out[0] = e[0]; out[1] = e[1]; out[2] = e[2]; out[3] = e[3];
+        }
+
+        /** §0.4: SNAP = 24 / min(1, camScale) world units (>= 24 world at any zoom). */
+        private float snapWorld() { return SEL_SNAP_PX / Math.min(1f, camScale); }
+
+        /** Distance from a point to a world box; 0 when the point is inside. */
+        private static float boxDist(float l, float t, float r, float b, float x, float y) {
+            float dx = (x < l) ? (l - x) : ((x > r) ? (x - r) : 0f);
+            float dy = (y < t) ? (t - y) : ((y > b) ? (y - b) : 0f);
+            return (float) Math.hypot(dx, dy);
+        }
+
+        /**
+         * v15 §4.7: top-most note/shape whose bbox is within SNAP of (x,y); 0 = none. Attach targets are
+         * notes and shapes only (§4.8, never arrows). excludeId (the other end's target) is skipped so the
+         * commit can never attach both ends to one box (edge points collapse -> length 0 -> server 400).
+         */
+        private long snapTarget(float x, float y, long excludeId, float[] outBox) {
+            float lim = snapWorld();
+            long best = 0L;
+            float bestD = Float.MAX_VALUE;
+            float[] b = new float[4];
+            List<Obj> os = objects;
+            if (os != null) for (int i = os.size() - 1; i >= 0; i--) {          // shapes, top-most first
+                Obj o = os.get(i);
+                if (o == null || o.id == excludeId || "arrow".equals(o.k)) continue;
+                float d = boxDist(o.x, o.y, o.x + o.w, o.y + o.h, x, y);
+                if (d <= lim && d < bestD) {
+                    bestD = d; best = o.id;
+                    b[0] = o.x; b[1] = o.y; b[2] = o.x + o.w; b[3] = o.y + o.h;
+                }
+            }
+            List<Note> ns = notes;
+            if (ns != null) for (int i = ns.size() - 1; i >= 0; i--) {          // notes, top-most first
+                Note n = ns.get(i);
+                if (n == null || n.id == excludeId) continue;
+                float d = boxDist(n.x, n.y, n.x + n.w, n.y + n.h, x, y);
+                if (d <= lim && d < bestD) {
+                    bestD = d; best = n.id;
+                    b[0] = n.x; b[1] = n.y; b[2] = n.x + n.w; b[3] = n.y + n.h;
+                }
+            }
+            if (best != 0L && outBox != null) {
+                outBox[0] = b[0]; outBox[1] = b[1]; outBox[2] = b[2]; outBox[3] = b[3];
+            }
+            return best;
+        }
+
         /** §2.3 (4): point-to-segment distance <= max(st.w/2, tol). */
         private static boolean hitStroke(WStroke s, float x, float y, float tol) {
             int n = s.pts.size();
@@ -1965,7 +2050,9 @@ public class MainActivity extends Activity {
             if (os != null) for (int i = os.size() - 1; i >= 0; i--) {
                 Obj o = os.get(i);
                 if (o == null || !"arrow".equals(o.k)) continue;
-                if (segDist(x, y, o.x1, o.y1, o.x2, o.y2) <= Math.max(o.bw * 0.5f, tol)) return o.id;
+                float[] e = new float[4];
+                arrowEndsOf(o, false, e);                          // v15 §2.3.3: hit-test the visible segment
+                if (segDist(x, y, e[0], e[1], e[2], e[3]) <= Math.max(o.bw * 0.5f, tol)) return o.id;
             }
             synchronized (strokes) {
                 for (int i = strokes.size() - 1; i >= 0; i--) {
@@ -1996,10 +2083,9 @@ public class MainActivity extends Activity {
             if (os != null) for (Obj o : os) {
                 if (o == null || o.id != id) continue;
                 if ("arrow".equals(o.k)) {
-                    float x1 = o.x1, y1 = o.y1, x2 = o.x2, y2 = o.y2;
-                    if (prevGeomActive && prevGeomId == id) { x1 = pgX1; y1 = pgY1; x2 = pgX2; y2 = pgY2; }
-                    else if (isMovingId(id)) { x1 += dragDx; y1 += dragDy; x2 += dragDx; y2 += dragDy; }
-                    out[0] = x1; out[1] = y1; out[2] = x2; out[3] = y2;
+                    float[] e = new float[4];
+                    arrowEndsOf(o, true, e);                       // v15: handles sit on the visible ends
+                    out[0] = e[0]; out[1] = e[1]; out[2] = e[2]; out[3] = e[3];
                     return 2;
                 }
                 float x = o.x, y = o.y, w = o.w, h = o.h;
@@ -2082,16 +2168,9 @@ public class MainActivity extends Activity {
             float s = camScale;
             for (Obj o : cur) {
                 if (o == null || !"arrow".equals(o.k)) continue;
-                float x1 = o.x1, y1 = o.y1, x2 = o.x2, y2 = o.y2;
-                if (prevGeomActive && prevGeomId == o.id) { x1 = pgX1; y1 = pgY1; x2 = pgX2; y2 = pgY2; }
-                else if (isMovingId(o.id)) { x1 += dragDx; y1 += dragDy; x2 += dragDx; y2 += dragDy; }
-                if (o.attachA != 0 || o.attachB != 0) {
-                    float[] bA = new float[4], bB = new float[4];
-                    boolean ha = o.attachA != 0 && bboxOfAttachTarget(o.attachA, true, bA);
-                    boolean hb = o.attachB != 0 && bboxOfAttachTarget(o.attachB, true, bB);
-                    float[] e = arrowEnds(x1, y1, x2, y2, ha ? bA : null, hb ? bB : null);
-                    x1 = e[0]; y1 = e[1]; x2 = e[2]; y2 = e[3];
-                }
+                float[] e = new float[4];
+                arrowEndsOf(o, true, e);                            // v15 §4.4: move preview + attach resolved
+                float x1 = e[0], y1 = e[1], x2 = e[2], y2 = e[3];
                 float sx1 = x1 * s + camX, sy1 = y1 * s + camY, sx2 = x2 * s + camX, sy2 = y2 * s + camY;
                 st.setColor(o.color);
                 st.setStrokeWidth(Math.max(0.6f, o.bw * s));
@@ -2116,7 +2195,9 @@ public class MainActivity extends Activity {
         private void drawSelection(Canvas c) {
             long[] cur = selSnapshot();
             boolean marquee = (sdMode == SD_MARQUEE);
-            if (cur.length == 0 && !marquee) return;
+            long snapId = pgSnapId;                                  // v15 §4.7: arrow-end snap indicator
+            boolean snap = (snapId != 0L && sdMode == SD_HANDLE);
+            if (cur.length == 0 && !marquee && !snap) return;
             Paint op = new Paint(Paint.ANTI_ALIAS_FLAG);
             op.setStyle(Paint.Style.STROKE);
             op.setColor(SEL_COLOR);
@@ -2151,6 +2232,21 @@ public class MainActivity extends Activity {
                 float r = Math.max(sdDownSx, sdCurSx), b = Math.max(sdDownSy, sdCurSy);
                 c.drawRect(l, t, r, b, op);
             }
+            if (snap) {
+                // v15 §4.7: dashed outline around the note/shape the dragged arrow end will attach to
+                // (a small marker at the snapped end when that bbox is too big to flash on e-ink)
+                float[] sb = new float[4];
+                if (snapIndicatorBox(sb)) {
+                    float l = sb[0] * s + camX - 4f, t = sb[1] * s + camY - 4f;
+                    float r = sb[2] * s + camX + 4f, b = sb[3] * s + camY + 4f;
+                    Paint sp = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    sp.setStyle(Paint.Style.STROKE);
+                    sp.setColor(SEL_COLOR);
+                    sp.setStrokeWidth(2f);
+                    sp.setPathEffect(new DashPathEffect(new float[]{8f, 6f}, 0f));
+                    c.drawRect(l, t, r, b, sp);
+                }
+            }
         }
 
         // ---------------- v14 pen gestures in SEL mode (§7.5, §7.6) - the pen thread only ----------------
@@ -2165,6 +2261,7 @@ public class MainActivity extends Activity {
             lastDragMs = 0L;
             lastPrevBox.setEmpty();
             prevGeomActive = false; prevGeomId = 0L; prevCommitted = false;
+            pgSnapId = 0L; pgAttA = 0L; pgAttB = 0L;            // v15: no snap indicator / preview attach left over
             hitId = 0L;
             if (movePending) { movePending = false; moveIds = null; dragDx = 0f; dragDy = 0f; }
             long[] cur = selSnapshot();
@@ -2260,16 +2357,22 @@ public class MainActivity extends Activity {
             }
             if (mode == SD_HANDLE) {
                 if (!prevGeomActive || prevGeomId != hId) {
-                    prevGeomActive = false; prevGeomId = 0L; hId = 0L; hIdx = -1;
+                    // nothing was previewed (tap on a handle): make sure no partial preview / snap
+                    // indicator pixels are left behind, then drop the state
+                    Rect had = new Rect(lastPrevBox);
                     lastPrevBox.setEmpty();
+                    prevGeomActive = false; prevGeomId = 0L; hId = 0L; hIdx = -1; pgSnapId = 0L;
+                    if (!had.isEmpty()) repaintRect(had);
                     return;
                 }
                 prevCommitted = true;                              // keep the preview until the mirror refreshes
                 prevModelVer = modelVersion;
                 prevCommitMs = System.currentTimeMillis();
-                repaintHandlePreview();
+                repaintHandlePreview();                            // final preview; sdMode is already NONE, so the
+                                                                   // v15 snap indicator is erased here
                 lastPrevBox.setEmpty();
-                String body = handleSetBody();                     // built while hId/hKind are still set
+                pgSnapId = 0L;                                     // indicator off; pgAtt* stay for the preview
+                String body = handleSetBody();                     // built while hId/hKind/pgAtt* are still set
                 hId = 0L; hIdx = -1;
                 if (body != null) postJsonAsync("/api/obj", body, "ObjSet");
                 return;
@@ -2281,7 +2384,7 @@ public class MainActivity extends Activity {
             if (sdMode == SD_NONE) return;
             sdMode = SD_NONE;
             prevCommitted = false; prevGeomActive = false; prevGeomId = 0L;
-            hId = 0L; hIdx = -1;
+            hId = 0L; hIdx = -1; pgSnapId = 0L;
             if (!movePending) { moveIds = null; dragDx = 0f; dragDy = 0f; }
             lastPrevBox.setEmpty();
         }
@@ -2309,6 +2412,12 @@ public class MainActivity extends Activity {
 
         /** Repaint the union of the model bbox and the currently drawn (preview) bbox of ids. */
         private void repaintIdsUnionScreen(long[] ids) {
+            Rect r = idsUnionScreenRect(ids);
+            if (r != null && !r.isEmpty()) repaintRect(r);
+        }
+
+        /** v15: screen rect covering both the model and the preview bbox of ids; null when nothing is known. */
+        private Rect idsUnionScreenRect(long[] ids) {
             float[] box = newBox();
             float[] b = new float[4];
             boolean any = false;
@@ -2316,20 +2425,67 @@ public class MainActivity extends Activity {
                 if (bboxOf(id, false, b)) { boxAdd(box, b[0], b[1], b[2], b[3]); any = true; }
                 if (bboxOf(id, true, b)) { boxAdd(box, b[0], b[1], b[2], b[3]); any = true; }
             }
-            if (!any) return;
+            if (!any) return null;
             Rect r = worldToScreen(box, 14f);
             if (!lastPrevBox.isEmpty()) { r.union(lastPrevBox); lastPrevBox.setEmpty(); }
-            repaintRect(r);
+            return r;
         }
 
         private void repaintHandlePreview() {
             float[] box = newBox();
             float[] b = new float[4];
             boolean any = false;
-            if (bboxOf(hId, false, b)) { boxAdd(box, b[0], b[1], b[2], b[3]); any = true; }
-            if (bboxOf(hId, true, b)) { boxAdd(box, b[0], b[1], b[2], b[3]); any = true; }
+            if ("arrow".equals(hKind)) {
+                // v15 §4.7: arrow bbox (model + preview, attach resolved) plus the snap target's bbox
+                arrowRegion(box, hId, pgSnapId);
+                any = !boxEmpty(box);
+            } else {
+                if (bboxOf(hId, false, b)) { boxAdd(box, b[0], b[1], b[2], b[3]); any = true; }
+                if (bboxOf(hId, true, b)) { boxAdd(box, b[0], b[1], b[2], b[3]); any = true; }
+            }
             if (!any) return;
             repaintPreview(worldToScreen(box, 14f));
+        }
+
+        /** v15 §4.7: world box = arrow bbox (model + preview) plus the snap indicator's box while active. */
+        private void arrowRegion(float[] box, long arrowId, long snapId) {
+            if (arrowId == 0L) return;
+            float[] b = new float[4];
+            if (bboxOf(arrowId, false, b)) boxAdd(box, b[0], b[1], b[2], b[3]);
+            if (bboxOf(arrowId, true, b)) boxAdd(box, b[0], b[1], b[2], b[3]);
+            if (snapId != 0L) {
+                float[] sb = new float[4];
+                if (snapIndicatorBox(sb)) boxAdd(box, sb[0] - 6f, sb[1] - 6f, sb[2] + 6f, sb[3] + 6f);
+            }
+        }
+
+        /**
+         * v15 §4.7: world box of the snap indicator = the snapped note/shape bbox (dashed outline), or a
+         * small marker around the snapped end when that bbox would cover more than 20 % of the screen
+         * (a 1200x2000 note would otherwise mean a near full-screen GU repaint every 160 ms, §7.6).
+         * The draw pass and arrowRegion() both call this, so the painted pixels and the repainted region
+         * can never disagree.
+         */
+        private boolean snapIndicatorBox(float[] out) {
+            if (pgSnapId == 0L || buffer == null) return false;
+            float[] sb = new float[4];
+            if (!bboxOfAttachTarget(pgSnapId, true, sb)) return false;
+            float s = Math.max(0.01f, camScale);
+            long area = (long) Math.max(1f, (sb[2] - sb[0]) * s) * (long) Math.max(1f, (sb[3] - sb[1]) * s);
+            long full = (long) buffer.getWidth() * (long) buffer.getHeight();
+            if (area * 5L > full) {
+                Obj o = findObj(hId);
+                float[] e = new float[4];
+                if (o != null) {
+                    arrowEndsOf(o, true, e);
+                    float ex = (hIdx == 0) ? e[0] : e[2], ey = (hIdx == 0) ? e[1] : e[3];
+                    float r = 16f / s;                                     // 32 screen px marker
+                    out[0] = ex - r; out[1] = ey - r; out[2] = ex + r; out[3] = ey + r;
+                    return true;
+                }
+            }
+            out[0] = sb[0]; out[1] = sb[1]; out[2] = sb[2]; out[3] = sb[3];
+            return true;
         }
 
         private Rect marqueeScreenRect() {
@@ -2349,7 +2505,9 @@ public class MainActivity extends Activity {
                 if (n >= SEL_MAX) break;
                 if (o == null) continue;
                 if ("arrow".equals(o.k)) {
-                    if (inBox(o.x1, o.y1, x1, y1, x2, y2) || inBox(o.x2, o.y2, x1, y1, x2, y2)) out[n++] = o.id;
+                    float[] e = new float[4];
+                    arrowEndsOf(o, false, e);                  // v15: visible (attached) endpoints
+                    if (inBox(e[0], e[1], x1, y1, x2, y2) || inBox(e[2], e[3], x1, y1, x2, y2)) out[n++] = o.id;
                 } else if (boxHits(o.x, o.y, o.x + o.w, o.y + o.h, x1, y1, x2, y2)) out[n++] = o.id;
             }
             List<Note> ns = notes;
@@ -2447,13 +2605,61 @@ public class MainActivity extends Activity {
             return true;
         }
 
-        /** Arrow endpoint drag: moves one end; attach is resolved on commit (the dragged end detaches). */
+        /**
+         * v15 §4.7: arrow endpoint drag with SNAP. The dragged end follows the pen; when it comes within
+         * SNAP (§0.4) of a note/shape bbox that end snaps to the bbox edge (arrowEnds, §4.4) and pgSnapId
+         * records the target for the snap indicator. Outside SNAP the end is free (attach null on commit).
+         * The other end keeps its attach; the length is kept >= MIN_SHAPE so the server cannot 400 (§8.5).
+         * The wire is untouched: handleSetBody() posts ONE obj set on lift.
+         */
         private boolean previewArrowHandle(float ddx, float ddy) {
-            pgX1 = hX1; pgY1 = hY1; pgX2 = hX2; pgY2 = hY2;
-            if (hIdx == 0) { pgX1 = r1(hX1 + ddx); pgY1 = r1(hY1 + ddy); }
-            else { pgX2 = r1(hX2 + ddx); pgY2 = r1(hY2 + ddy); }
+            Obj o = findObj(hId);
+            if (o == null) return false;
+            boolean dragA = (hIdx == 0);
+            float ox = dragA ? hX2 : hX1, oy = dragA ? hY2 : hY1;        // the end that stays put
+            float nx = (dragA ? hX1 : hX2) + ddx, ny = (dragA ? hY1 : hY2) + ddy;
+            long otherAtt = dragA ? o.attachB : o.attachA;
+            float[] bOther = new float[4];
+            boolean hasOther = otherAtt != 0L && bboxOfAttachTarget(otherAtt, true, bOther);
+            float[] sb = new float[4];
+            long snap = snapTarget(nx, ny, otherAtt, sb);                // nearest bbox within SNAP of the end
+            float[] e = new float[4];
+            if (snap != 0L) {
+                previewEnds(dragA, nx, ny, ox, oy, sb, hasOther ? bOther : null, e);
+                if ((float) Math.hypot(e[2] - e[0], e[3] - e[1]) < SEL_ARROW_MIN) snap = 0L;   // would 400
+            }
+            if (snap == 0L) {
+                float ddx2 = nx - ox, ddy2 = ny - oy;
+                float len = (float) Math.hypot(ddx2, ddy2);
+                if (len < SEL_ARROW_MIN) {                               // clamp: arrow length >= MIN_SHAPE
+                    float ux, uy;
+                    if (len > 1e-3f) { ux = ddx2 / len; uy = ddy2 / len; }
+                    else {
+                        ux = dragA ? (hX1 - hX2) : (hX2 - hX1);
+                        uy = dragA ? (hY1 - hY2) : (hY2 - hY1);
+                        float bl = (float) Math.hypot(ux, uy);
+                        if (bl > 1e-3f) { ux /= bl; uy /= bl; } else { ux = 1f; uy = 0f; }
+                    }
+                    nx = ox + ux * SEL_ARROW_MIN;
+                    ny = oy + uy * SEL_ARROW_MIN;
+                }
+            }
+            if (snap != pgSnapId) Log.i(TAG, "ARROW_SNAP id=" + snap + " end=" + (dragA ? "a" : "b"));
+            pgX1 = r1(dragA ? nx : ox); pgY1 = r1(dragA ? ny : oy);
+            pgX2 = r1(dragA ? ox : nx); pgY2 = r1(dragA ? oy : ny);
+            pgAttA = dragA ? snap : o.attachA;
+            pgAttB = dragA ? o.attachB : snap;
+            pgSnapId = snap;
             prevGeomActive = true; prevGeomId = hId;
             return true;
+        }
+
+        /** v15: preview endpoints for the length check - the same pure function the draw pass runs. */
+        private static void previewEnds(boolean dragA, float nx, float ny, float ox, float oy,
+                                        float[] bSnap, float[] bOther, float[] out) {
+            float[] r = dragA ? arrowEnds(nx, ny, ox, oy, bSnap, bOther)
+                              : arrowEnds(ox, oy, nx, ny, bOther, bSnap);
+            out[0] = r[0]; out[1] = r[1]; out[2] = r[2]; out[3] = r[3];
         }
 
         // ---------------- v14 loopback POSTs (never on the render/pen thread) ----------------
@@ -2538,13 +2744,13 @@ public class MainActivity extends Activity {
             StringBuilder b = new StringBuilder("{\"op\":\"set\",\"uid\":\"" + UID_TABLET + "\",\"id\":").append(hId);
             if ("arrow".equals(hKind)) {
                 Obj o = findObj(hId);
-                long a = (o != null) ? o.attachA : 0L;
-                long bb = (o != null) ? o.attachB : 0L;
-                if (hIdx == 0) a = 0L; else bb = 0L;              // the dragged end detaches (§4.7); the other keeps attach
+                // v15 §4.7: the dragged end carries the snap decision (pgAttA/pgAttB, 0 = detached); the
+                // other end keeps its attach. ONE obj set with endpoints + attach; the server re-snaps
+                // attached ends and broadcasts the full obj set frame.
                 b.append(",\"x1\":").append(num1(pgX1)).append(",\"y1\":").append(num1(pgY1))
                  .append(",\"x2\":").append(num1(pgX2)).append(",\"y2\":").append(num1(pgY2))
-                 .append(",\"attach\":{\"a\":").append(a == 0L ? "null" : String.valueOf(a))
-                 .append(",\"b\":").append(bb == 0L ? "null" : String.valueOf(bb)).append("}");
+                 .append(",\"attach\":{\"a\":").append(pgAttA == 0L ? "null" : String.valueOf(pgAttA))
+                 .append(",\"b\":").append(pgAttB == 0L ? "null" : String.valueOf(pgAttB)).append("}");
                 if (o != null) b.append(",\"c\":\"").append(hexOf(o.color)).append("\",\"w\":").append(num1(o.bw));
             } else {
                 b.append(",\"x\":").append(num1(pgX)).append(",\"y\":").append(num1(pgY))
@@ -2594,14 +2800,18 @@ public class MainActivity extends Activity {
                 Obj o = os.get(i);
                 if (o == null || !"arrow".equals(o.k) || (o.attachA == 0L && o.attachB == 0L)) continue;
                 float[] bA = new float[4], bB = new float[4];
-                boolean ha = o.attachA != 0L && bboxOfAttachTarget(o.attachA, true, bA);
-                boolean hb = o.attachB != 0L && bboxOfAttachTarget(o.attachB, true, bB);
+                // v15: model truth (preview=false). This runs right after a wire move was written into the
+                // mirror, so the preview offsets (dragDx/dragDy, pg*) must NOT take part - v14 applied our
+                // own committed move a second time here and left the arrow offset until the next refetch.
+                boolean ha = o.attachA != 0L && bboxOfAttachTarget(o.attachA, false, bA);
+                boolean hb = o.attachB != 0L && bboxOfAttachTarget(o.attachB, false, bB);
                 float[] e = arrowEnds(o.x1, o.y1, o.x2, o.y2, ha ? bA : null, hb ? bB : null);
-                if (Math.abs(e[0] - o.x1) < 0.05f && Math.abs(e[1] - o.y1) < 0.05f
-                        && Math.abs(e[2] - o.x2) < 0.05f && Math.abs(e[3] - o.y2) < 0.05f) continue;
+                float ex1 = r1(e[0]), ey1 = r1(e[1]), ex2 = r1(e[2]), ey2 = r1(e[3]);   // r1: same as the server
+                if (Math.abs(ex1 - o.x1) < 0.05f && Math.abs(ey1 - o.y1) < 0.05f
+                        && Math.abs(ex2 - o.x2) < 0.05f && Math.abs(ey2 - o.y2) < 0.05f) continue;
                 if (out == null) out = new ArrayList<>(os);
                 Obj c = copyObj(o);
-                c.x1 = e[0]; c.y1 = e[1]; c.x2 = e[2]; c.y2 = e[3];
+                c.x1 = ex1; c.y1 = ey1; c.x2 = ex2; c.y2 = ey2;
                 out.set(i, c);
             }
             if (out == null) return false;
@@ -2680,11 +2890,18 @@ public class MainActivity extends Activity {
                     }
                 }
             }
+            // v15 §3.2 / §4.4(f): the arrow fix-up rides in the same frame as "upd". WebSink.objMoved carries
+            // (seq, ids, dx, dy) only (design §8.4 - no upd list reaches the tablet), so the server's upd
+            // entries cannot be written verbatim here; recomputeAttachedArrows() runs the same pure function
+            // (arrowEnds, r1-rounded) against the already-shifted bboxes, so the local result equals upd,
+            // and the objectsChanged() refetch that follows every obj move overwrites the mirror with the
+            // stored values anyway. Our own preview offset is dropped FIRST: with it still active the
+            // recompute would add dragDx/dragDy a second time (v14 bug - arrow left shifted by 2x the move).
+            if (mine) clearMovePending();
             if (recomputeAttachedArrows()) och = true;
             for (long id : idl) if (bboxOf(id, false, b)) boxAdd(region, b[0], b[1], b[2], b[3]);
             addAttachedArrowBox(region, objects);
             if (fseq > 0L && fseq > objsSeq) objsSeq = fseq;
-            if (mine) clearMovePending();
             if (nch || och || sch) modelVersion++;
             Log.i(TAG, "OBJ_MOVE ids=" + idl.length + " dx=" + dx + " dy=" + dy
                     + " seq=" + fseq + " strokes=" + sch + " notes=" + nch + " objs=" + och);
@@ -2747,19 +2964,73 @@ public class MainActivity extends Activity {
             camY = ny - wy0 * ns;
             gLastX = nx; gLastY = ny; gLastDist = d;
             long now = System.currentTimeMillis();
-            if (now - lastCamMs >= 120) {            // e-ink: ~8 Hz w trakcie gestu
+            camDirty = true;                         // v15-fix: the render loop repaints (UI thread stays free)
+            if (now - lastCamMs >= 120) {            // e-ink: ~8 Hz in-gesture updates
                 lastCamMs = now;
-                repaintWorld();
-                pushDirty();
+                notifyView();
             }
         }
 
         private void endGesture() {
             gesturing = false;
             gestureActive = false;
-            repaintWorld();
-            pushDirty();
+            camDirty = true;
+            notifyView();
+            try {                                    // #v15-fix: remember the camera across app restarts
+                getContext().getSharedPreferences("cam", Context.MODE_PRIVATE).edit()
+                        .putFloat("x", camX).putFloat("y", camY).putFloat("s", camScale).apply();
+            } catch (Throwable t) { Log.w(TAG, "CAMSAVE fail " + t); }
             Log.i(TAG, "GESTURE end cam=" + camX + "," + camY + " s=" + camScale);
+        }
+
+        /** #v15-fix: set by the gesture handlers; the InkRender loop does repaintWorld()+pushDirty(). */
+        private volatile boolean camDirty = false;
+
+        /** #v15-fix: pull the persisted strokes from our own server and merge them into the buffer. */
+        void loadInkFromServer() {
+            final int port = boardPort;
+            if (port <= 0) return;
+            new Thread(() -> {
+                try {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new java.net.URL("http://127.0.0.1:" + port + "/api/strokes").openConnection();
+                    c.setConnectTimeout(2000); c.setReadTimeout(3000); c.setUseCaches(false);
+                    java.io.InputStream in = c.getInputStream();
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[8192]; int n;
+                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                    in.close(); c.disconnect();
+                    org.json.JSONArray arr = new org.json.JSONObject(bos.toString("UTF-8")).optJSONArray("strokes");
+                    if (arr == null) return;
+                    int added = 0;
+                    synchronized (strokes) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            org.json.JSONObject o = arr.getJSONObject(i);
+                            long id = o.optLong("id", 0);
+                            boolean dup = false;
+                            for (WStroke x : strokes) if (x.id == id) { dup = true; break; }
+                            if (dup) continue;
+                            WStroke s = new WStroke();
+                            s.id = id;
+                            s.w = (float) o.optDouble("w", 3.0);
+                            try { s.color = Color.parseColor(o.optString("c", "#000000")); } catch (Throwable ignore) {}
+                            s.alpha = (float) o.optDouble("a", 1.0);
+                            s.hl = o.optInt("hl", 0) == 1;
+                            org.json.JSONArray p = o.optJSONArray("pts");
+                            if (p != null) for (int k = 0; k + 1 < p.length(); k += 2) {
+                                s.pts.add(new float[]{(float) p.getDouble(k), (float) p.getDouble(k + 1)});
+                            }
+                            if (s.pts.isEmpty()) continue;
+                            strokes.add(s);
+                            added++;
+                        }
+                    }
+                    Log.i(TAG, "LOAD_INK added=" + added + " total=" + strokes.size());
+                    if (added > 0) {
+                        ui.post(() -> { repaintWorld(); pushDirty(); });
+                    }
+                } catch (Throwable t) { Log.w(TAG, "LOAD_INK fail " + t); }
+            }, "InkLoad").start();
         }
 
         // ---- #24: strokes drawn in a browser (received over our own /stream) ----
@@ -2887,6 +3158,38 @@ public class MainActivity extends Activity {
             repaintWorld();
             pushDirty();
             Log.i(TAG, "CAMERA_SET s=" + s + " t=" + tx + "," + ty);
+        }
+
+        /** Test hook: synthetic two-finger pan (used by `--ez pantest true`). */
+        void syntheticPan() {
+            final Handler h = new Handler(Looper.getMainLooper());
+            final long t0 = SystemClock.uptimeMillis();
+            final float x0 = 700, x1 = 1000, y = 1500;
+            final MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[2];
+            for (int i = 0; i < 2; i++) { pp[i] = new MotionEvent.PointerProperties(); pp[i].id = i; pp[i].toolType = MotionEvent.TOOL_TYPE_FINGER; }
+            final MotionEvent.PointerCoords[] pc = new MotionEvent.PointerCoords[2];
+            for (int i = 0; i < 2; i++) { pc[i] = new MotionEvent.PointerCoords(); pc[i].pressure = 1f; pc[i].size = 1f; }
+            pc[0].x = x0; pc[0].y = y; pc[1].x = x1; pc[1].y = y;
+            MotionEvent d0 = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 1, new MotionEvent.PointerProperties[]{pp[0]}, new MotionEvent.PointerCoords[]{pc[0]}, 0, 0, 1f, 1f, 0, 0, 0x1002, 0);
+            onTouchEvent(d0); d0.recycle();
+            MotionEvent p1 = MotionEvent.obtain(t0, t0 + 10, MotionEvent.ACTION_POINTER_DOWN | (1 << 8), 2, pp, pc, 0, 0, 1f, 1f, 0, 0, 0x1002, 0);
+            onTouchEvent(p1); p1.recycle();
+            Log.i(TAG, "PANTEST start cam=" + camX + "," + camY + " s=" + camScale);
+            for (int i = 1; i <= 12; i++) {
+                final int step = i;
+                h.postDelayed(() -> {
+                    pc[0].x = x0 - step * 20; pc[1].x = x1 - step * 20;
+                    MotionEvent mv = MotionEvent.obtain(t0, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, 2, pp, pc, 0, 0, 1f, 1f, 0, 0, 0x1002, 0);
+                    onTouchEvent(mv); mv.recycle();
+                }, i * 60L);
+            }
+            h.postDelayed(() -> {
+                MotionEvent pu = MotionEvent.obtain(t0, SystemClock.uptimeMillis(), MotionEvent.ACTION_POINTER_UP | (1 << 8), 2, pp, pc, 0, 0, 1f, 1f, 0, 0, 0x1002, 0);
+                onTouchEvent(pu); pu.recycle();
+                MotionEvent up = MotionEvent.obtain(t0, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, 1, new MotionEvent.PointerProperties[]{pp[0]}, new MotionEvent.PointerCoords[]{pc[0]}, 0, 0, 1f, 1f, 0, 0, 0x1002, 0);
+                onTouchEvent(up); up.recycle();
+                Log.i(TAG, "PANTEST done cam=" + camX + "," + camY + " s=" + camScale);
+            }, 800);
         }
 
         void renderAll() {

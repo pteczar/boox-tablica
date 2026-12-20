@@ -152,7 +152,7 @@ public class MainActivity extends Activity {
         });
         gumBtn = addToolButton(root, 726, "GUM OFF", v -> {
             gumMode = !gumMode;
-            if (gumMode) arrowMode = false;            // GUM and STRZALKA are exclusive tools
+            if (gumMode) { arrowMode = false; shapeMode = SH_NONE; }   // GUM is exclusive with STRZALKA/RECT/OWAL/LINIA
             toolMsg = "";
             applyToolState();
         });
@@ -160,7 +160,27 @@ public class MainActivity extends Activity {
         noteBtn = addToolButton(root, 990, "NOTATKA", v -> createNote());
         arrowBtn = addToolButton(root, 1122, "STRZALKA OFF", v -> {
             arrowMode = !arrowMode;
-            if (arrowMode) gumMode = false;            // STRZALKA and GUM are exclusive tools
+            if (arrowMode) { gumMode = false; shapeMode = SH_NONE; }   // STRZALKA is exclusive with GUM/RECT/OWAL/LINIA
+            toolMsg = "";
+            applyToolState();
+        });
+        // v16 shapes (design §5): RECT / OWAL / LINIA - drag-create on the tablet. One at a time and
+        // exclusive with GUM and STRZALKA; the pen only previews while one of them is ON.
+        rectBtn = addToolButton(root, 1246, "RECT OFF", v -> {
+            shapeMode = (shapeMode == SH_RECT) ? SH_NONE : SH_RECT;
+            if (shapeMode != SH_NONE) { gumMode = false; arrowMode = false; }
+            toolMsg = "";
+            applyToolState();
+        });
+        ovalBtn = addToolButton(root, 1378, "OWAL OFF", v -> {
+            shapeMode = (shapeMode == SH_ELLIPSE) ? SH_NONE : SH_ELLIPSE;
+            if (shapeMode != SH_NONE) { gumMode = false; arrowMode = false; }
+            toolMsg = "";
+            applyToolState();
+        });
+        lineBtn = addToolButton(root, 1510, "LINIA OFF", v -> {
+            shapeMode = (shapeMode == SH_LINE) ? SH_NONE : SH_LINE;
+            if (shapeMode != SH_NONE) { gumMode = false; arrowMode = false; }
             toolMsg = "";
             applyToolState();
         });
@@ -289,6 +309,7 @@ public class MainActivity extends Activity {
     private volatile boolean penInSel = false;            // v14: the gesture in flight is a SEL gesture (no ink)
     private volatile boolean penInGum = false;            // v16: the gesture in flight is a GUM erase tap (no ink)
     private volatile boolean penInArrow = false;          // v16: the gesture in flight is a STRZALKA drag (no ink)
+    private volatile boolean penInShape = false;          // v16: the gesture in flight is a RECT/OWAL/LINIA drag (no ink)
 
     /** #8: sesja odreczna trzymana na stale (jak w natywnych Notes) — zamykana przy onPause. */
     private static final boolean SESSION_ALWAYS = true;    // #8: sesja otwarta bez timera (jak natywne Notes)
@@ -345,15 +366,24 @@ public class MainActivity extends Activity {
     private static final int[] PEN_W_PX = {3, 6, 12};   // GRUB: pen width in SCREEN px -> world = px / camScale
     private static final float HL_ALPHA = 0.35f;        // highlighter opacity (viewer HL_A)
     private static final int UNDO_MAX = 24;             // bounded COFNIJ stack
+    // v16 shapes (§5): one drag = one POST /api/obj {op:add}; constants match the wire contract §0.4/§5.1
+    private static final int SH_NONE = 0, SH_RECT = 1, SH_ELLIPSE = 2, SH_LINE = 3;
+    private static final float SHAPE_FILL = 0.15f;      // FILL: default shape fill alpha (0.15, server clamps 0..0.4)
+    private static final float SHAPE_BW = 2.0f;         // border width, world units (server clamps 1..12)
+    private static final float SHAPE_MIN_WORLD = 20f;   // MIN_SHAPE: min rect/ellipse w,h and min line length
+    private static final float SHAPE_MAX_WORLD = 4000f; // server clamp w,h <= 4000 (§5.1)
+    private static final float SHAPE_MIN_DRAG_PX = 12f; // a drag shorter than this (screen px) creates nothing
     private volatile int colorIdx = 0;                  // KOLOR
     private volatile int widthIdx = 0;                  // GRUB
     private volatile boolean hlMode = false;            // HL
     private volatile boolean gumMode = false;           // GUM (eraser)
     private volatile boolean arrowMode = false;         // STRZALKA
+    private volatile int shapeMode = SH_NONE;           // v16: RECT / OWAL / LINIA (SH_NONE = off)
     private volatile String toolMsg = "";               // last tool result, shown in the HUD
     private volatile long curStrokeId = 0L;             // id of the tablet ink stroke in flight (COFNIJ)
     private final java.util.ArrayDeque<Long> undoIds = new java.util.ArrayDeque<>();
     private Button colorBtn, widthBtn, hlBtn, gumBtn, undoBtn, noteBtn, arrowBtn;
+    private Button rectBtn, ovalBtn, lineBtn;           // v16 shapes: RECT / OWAL / LINIA toggles
 
     /** v14 §7.1: toggling SEL only flips InkSurface.selectMode (volatile) - the buffer is never touched here. */
     private void toggleSelectMode() {
@@ -437,8 +467,19 @@ public class MainActivity extends Activity {
         if (hlBtn != null) hlBtn.setText(hlMode ? "HL ON" : "HL OFF");
         if (gumBtn != null) gumBtn.setText(gumMode ? "GUM ON" : "GUM OFF");
         if (arrowBtn != null) arrowBtn.setText(arrowMode ? "STRZALKA ON" : "STRZALKA OFF");
+        if (rectBtn != null) rectBtn.setText(shapeMode == SH_RECT ? "RECT ON" : "RECT OFF");
+        if (ovalBtn != null) ovalBtn.setText(shapeMode == SH_ELLIPSE ? "OWAL ON" : "OWAL OFF");
+        if (lineBtn != null) lineBtn.setText(shapeMode == SH_LINE ? "LINIA ON" : "LINIA OFF");
         Log.i(TAG, "TOOL color=" + hex6(PALETTE[colorIdx]) + " w=" + PEN_W_PX[widthIdx]
-                + " hl=" + hlMode + " gum=" + gumMode + " arrow=" + arrowMode);
+                + " hl=" + hlMode + " gum=" + gumMode + " arrow=" + arrowMode + " shape=" + shapeModeName(shapeMode));
+    }
+
+    /** v16: RECT / OWAL / LINIA / off - for the TOOL log line. */
+    private static String shapeModeName(int m) {
+        if (m == SH_RECT) return "rect";
+        if (m == SH_ELLIPSE) return "ellipse";
+        if (m == SH_LINE) return "line";
+        return "off";
     }
 
     /** v16: COFNIJ - pops the newest tablet stroke id, drops it locally, POSTs /api/del. */
@@ -584,6 +625,7 @@ public class MainActivity extends Activity {
 
     private static String hex6(int c) { return String.format(Locale.US, "#%06X", c & 0xFFFFFF); }
     private static String f1(float v) { return String.format(Locale.US, "%.1f", v); }
+    private static String f2(float v) { return String.format(Locale.US, "%.2f", v); }   // v16: shape fill alpha (0.15)
 
     /** #11: dialog with a QR code pointing at the viewer page. */
     private void showQr() {
@@ -763,19 +805,25 @@ public class MainActivity extends Activity {
                 surface.selDown(x, y);
                 return;
             }
-            // v16: tablet tool routing - SEL first (above), then GUM, then STRZALKA, else plain ink.
-            // penDownNow stays set/cleared by onDown/onUp in every mode, so the render loop and the
-            // objects mirror keep treating any pen gesture the same way.
+            // v16: tablet tool routing - SEL first (above), then GUM, then STRZALKA, then the shape tools
+            // (RECT/OWAL/LINIA), else plain ink. penDownNow stays set/cleared by onDown/onUp in every
+            // mode, so the render loop and the objects mirror keep treating any pen gesture the same way.
             boolean gum = gumMode;
             boolean arr = !gum && arrowMode;
+            int shp = (gum || arr) ? SH_NONE : shapeMode;        // v16: RECT / OWAL / LINIA drag-create
             penInGum = gum;
             penInArrow = arr;
+            penInShape = (shp != SH_NONE);
             if (gum) {
                 eraseAt(x, y);                                       // tap = erase that id, no drawing
                 return;
             }
             if (arr) {
                 if (surface != null) surface.arrowDown(x, y);        // pen down = the arrow tail
+                return;
+            }
+            if (shp != SH_NONE) {
+                if (surface != null) surface.shapeDown(shp, x, y);   // pen down = the shape anchor (no ink)
                 return;
             }
             curStrokeId = 0L;
@@ -801,6 +849,10 @@ public class MainActivity extends Activity {
                 if (surface != null) surface.arrowMove(x, y, pr);
                 return;
             }
+            if (penInShape) {                                  // v16: RECT/OWAL/LINIA preview only, no ink
+                if (surface != null) surface.shapeMove(x, y, pr);
+                return;
+            }
             if (surface != null) surface.move(x, y, pr);
             if (PUSH && surface != null) surface.pushNow();   // REFERENCJA: kafle w trakcie kreski
             if (board != null && surface != null) board.strokePoint(surface.wx(x), surface.wy(y), pr);    // #16: world coords
@@ -812,14 +864,18 @@ public class MainActivity extends Activity {
             boolean sel = penInSel;
             boolean gum = penInGum;
             boolean arr = penInArrow;
+            boolean shp = penInShape;
             penInSel = false;
             penInGum = false;
             penInArrow = false;
+            penInShape = false;
             if (sel) {                                         // v14: commit the gesture (move POST / resize POST / marquee)
                 if (surface != null) surface.selUp(x, y);
             } else if (gum) {                                  // v16: the erase already ran on pen down
             } else if (arr) {                                  // v16: STRZALKA - commit the arrow (POST /api/obj add)
                 if (surface != null) surface.arrowUp(x, y);
+            } else if (shp) {                                  // v16: RECT/OWAL/LINIA - commit the shape (POST /api/obj add)
+                if (surface != null) surface.shapeUp(x, y);
             } else {
                 if (surface != null) surface.end(x, y);
                 if (PUSH && surface != null) surface.pushNow();   // utrwal kreske w warstwie raz, po odlozeniu
@@ -2505,7 +2561,8 @@ public class MainActivity extends Activity {
             long snapId = pgSnapId;                                  // v15 §4.7: arrow-end snap indicator
             boolean snap = (snapId != 0L && sdMode == SD_HANDLE);
             boolean arrowDraft = arrowDrag;                          // v16: STRZALKA preview lives in this pass
-            if (cur.length == 0 && !marquee && !snap && !arrowDraft) return;
+            boolean shapeDraft = shapeDrag;                          // v16: RECT/OWAL/LINIA preview lives in this pass
+            if (cur.length == 0 && !marquee && !snap && !arrowDraft && !shapeDraft) return;
             Paint op = new Paint(Paint.ANTI_ALIAS_FLAG);
             op.setStyle(Paint.Style.STROKE);
             op.setColor(SEL_COLOR);
@@ -2556,6 +2613,7 @@ public class MainActivity extends Activity {
                 }
             }
             if (arrowDraft) drawArrowPreview(c);                     // v16: STRZALKA preview (line + head)
+            if (shapeDraft) drawShapePreview(c);                     // v16: RECT/OWAL/LINIA preview
         }
 
         /** v16: STRZALKA preview - the very same arrow shape drawArrows() paints, at the pen colour. */
@@ -2570,6 +2628,38 @@ public class MainActivity extends Activity {
             float bwp = 3f / Math.max(0.01f, s);                     // same world width the POST sends
             arrowShape(c, e[0] * s + camX, e[1] * s + camY, e[2] * s + camX, e[3] * s + camY,
                     toolColor, bwp, st, hd);
+        }
+
+        /**
+         * v16 §5: RECT / OWAL / LINIA preview - the same geometry drawShapes() paints for the stored
+         * object (fill hlTint(c, 0.15) + border c, width 2 world units), in the current palette colour.
+         * Rendered from the world anchor/current point, so it can never disagree with the POST on lift.
+         */
+        private void drawShapePreview(Canvas c) {
+            if (!shapeDrag || c == null) return;
+            float s = Math.max(0.01f, camScale);
+            float l = Math.min(shX0, shX1) * s + camX, t = Math.min(shY0, shY1) * s + camY;
+            float r = Math.max(shX0, shX1) * s + camX, b = Math.max(shY0, shY1) * s + camY;
+            Paint st = new Paint(Paint.ANTI_ALIAS_FLAG);
+            st.setStyle(Paint.Style.STROKE);
+            st.setStrokeJoin(Paint.Join.ROUND);
+            st.setStrokeCap(Paint.Cap.ROUND);
+            st.setColor(toolColor);
+            st.setStrokeWidth(Math.max(1f, SHAPE_BW * s));            // 2 world units, like drawShapes()
+            if (shapeKind == SH_LINE) {
+                c.drawLine(shX0 * s + camX, shY0 * s + camY, shX1 * s + camX, shY1 * s + camY, st);
+                return;
+            }
+            Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(hlTint(toolColor, SHAPE_FILL));             // 15 % tint, opaque pre-blend
+            if (shapeKind == SH_ELLIPSE) {
+                c.drawOval(l, t, r, b, fill);
+                c.drawOval(l, t, r, b, st);
+            } else {
+                c.drawRect(l, t, r, b, fill);
+                c.drawRect(l, t, r, b, st);
+            }
         }
 
         // =====================================================================================
@@ -2679,6 +2769,137 @@ public class MainActivity extends Activity {
             if (!arrowDrag) return;
             arrowDrag = false;
             arrowPrevBox.setEmpty();
+        }
+
+        // =====================================================================================
+        // v16 shapes (§5): RECT / OWAL / LINIA - one drag = one bbox, one POST /api/obj {op:add} on
+        // lift. The model is never touched here: the preview is a draw-time overlay only and the
+        // mirror draws the stored shape once the refetch lands (same contract as STRZALKA).
+        // =====================================================================================
+
+        private volatile boolean shapeDrag = false;      // a RECT/OWAL/LINIA gesture is in flight
+        private int shapeKind = SH_NONE;                 // SH_RECT | SH_ELLIPSE | SH_LINE
+        private float shX0, shY0, shX1, shY1;            // anchor + pen, world coords
+        private final Rect shapePrevBox = new Rect();    // screen region painted by the last preview step
+        private boolean shapePainted = false;            // at least one preview frame reached the buffer
+        private long shapeLastMs = 0L;
+        private float shapeLastSx, shapeLastSy;
+
+        /** v16 §5: screen travel since the anchor (px) - the 12 screen px create threshold. */
+        private float shapeTravelPx() {
+            float s = Math.max(0.01f, camScale);
+            return (float) Math.hypot((shX1 - shX0) * s, (shY1 - shY0) * s);
+        }
+
+        /** v16 §5: world box around the preview bbox (border + safety margin), for the regional repaint. */
+        private float[] shapePreviewBox() {
+            float pad = 12f + SHAPE_BW;                  // border/2 + hand margin, world units
+            float[] box = newBox();
+            boxAdd(box, Math.min(shX0, shX1) - pad, Math.min(shY0, shY1) - pad,
+                        Math.max(shX0, shX1) + pad, Math.max(shY0, shY1) + pad);
+            return box;
+        }
+
+        /** v16 §5: repaint the union of the previous and the current preview box (one GU per step). */
+        private void repaintShapePreview() {
+            if (!shapeDrag || buffer == null) return;
+            Rect now = worldToScreen(shapePreviewBox(), 14f);
+            Rect u = new Rect(now);
+            if (!shapePrevBox.isEmpty()) u.union(shapePrevBox);
+            shapePrevBox.set(now);
+            shapePainted = true;
+            repaintRect(u);
+        }
+
+        /** v16 §5: RECT/OWAL/LINIA pen-down - the anchor. kind = SH_RECT | SH_ELLIPSE | SH_LINE. */
+        void shapeDown(int kind, float sx, float sy) {
+            if (buffer == null) return;
+            shapeKind = kind;
+            shX0 = wx(sx); shY0 = wy(sy);
+            shX1 = shX0; shY1 = shY0;
+            shapeDrag = true;
+            shapePainted = false;
+            shapePrevBox.setEmpty();
+            shapeLastMs = 0L;
+            shapeLastSx = sx; shapeLastSy = sy;
+            Log.i(TAG, "SHAPE_DOWN k=" + shapeModeName(kind) + " at=" + r1(shX0) + "," + r1(shY0));
+        }
+
+        /** v16 §5: pen-move - the preview follows the pen, repainted at DRAG_HZ once past 12 screen px. */
+        void shapeMove(float sx, float sy, float pr) {
+            if (!shapeDrag || buffer == null) return;
+            shX1 = wx(sx); shY1 = wy(sy);
+            if (shapeTravelPx() < SHAPE_MIN_DRAG_PX) return;          // a tap / wobble paints nothing
+            long now = System.currentTimeMillis();
+            if (now - shapeLastMs < SEL_DRAG_MS) return;              // §0.4 DRAG_HZ = 6 (160 ms)
+            if (Math.hypot(sx - shapeLastSx, sy - shapeLastSy) < SEL_MIN_REPAINT_PX) return;
+            shapeLastMs = now; shapeLastSx = sx; shapeLastSy = sy;
+            repaintShapePreview();
+        }
+
+        /**
+         * v16 §5: RECT/OWAL/LINIA pen-up - erase the preview, then ONE POST /api/obj {op:add}. A drag
+         * shorter than 12 screen px and a shape under MIN_SHAPE (rect/ellipse: w or h < 20 world; line:
+         * length < 20) are discarded, so the server never clamps a sliver or 400s a short line.
+         */
+        void shapeUp(float sx, float sy) {
+            if (!shapeDrag) return;
+            shX1 = wx(sx); shY1 = wy(sy);
+            int kind = shapeKind;
+            float travelPx = shapeTravelPx();
+            boolean painted = shapePainted;
+            Rect was = new Rect();
+            if (!shapePrevBox.isEmpty()) was.set(shapePrevBox);
+            shapeDrag = false;                            // drawSelection stops painting the preview
+            shapePainted = false;
+            shapeKind = SH_NONE;
+            shapePrevBox.setEmpty();
+            if (painted && !was.isEmpty()) repaintRect(was);          // erase the preview pixels
+            if (kind == SH_NONE) return;
+            if (travelPx < SHAPE_MIN_DRAG_PX) {                       // < 12 screen px: no request
+                MainActivity.this.toolMsg = shapeModeName(kind) + " ZA MALY";
+                return;
+            }
+            float x0 = Math.min(shX0, shX1), y0 = Math.min(shY0, shY1);
+            float rw = r1(Math.abs(shX1 - shX0)), rh = r1(Math.abs(shY1 - shY0));
+            if (rw > SHAPE_MAX_WORLD) rw = SHAPE_MAX_WORLD;          // §5.1: server clamps w,h to 20..4000
+            if (rh > SHAPE_MAX_WORLD) rh = SHAPE_MAX_WORLD;
+            int rev = 0;
+            String k;
+            if (kind == SH_LINE) {
+                k = "line";
+                rev = ((shX1 - shX0) * (shY1 - shY0) < 0f) ? 1 : 0;   // §5.1: rev from the drag direction
+                if ((float) Math.hypot(rw, rh) < SHAPE_MIN_WORLD) {  // server: length < MIN_SHAPE -> 400
+                    MainActivity.this.toolMsg = "LINIA ZA KROTKA";
+                    return;
+                }
+            } else {
+                k = (kind == SH_ELLIPSE) ? "ellipse" : "rect";
+                if (rw < SHAPE_MIN_WORLD || rh < SHAPE_MIN_WORLD) {  // min side 20 world: discard
+                    MainActivity.this.toolMsg = shapeModeName(kind) + " ZA MALY";
+                    return;
+                }
+            }
+            String body = "{\"op\":\"add\",\"k\":\"" + k + "\",\"pg\":0,\"uid\":\"" + UID_TABLET + "\""
+                    + ",\"cid\":\"sh" + System.currentTimeMillis() + "\""
+                    + ",\"x\":" + num1(r1(x0)) + ",\"y\":" + num1(r1(y0))
+                    + ",\"w\":" + num1(rw) + ",\"h\":" + num1(rh)
+                    + (kind == SH_LINE ? ",\"rev\":" + rev : "")
+                    + ",\"c\":\"" + hexOf(toolColor) + "\""
+                    + ",\"bw\":" + num1(SHAPE_BW) + ",\"f\":" + f2(SHAPE_FILL) + "}";
+            Log.i(TAG, "SHAPE_ADD_POST " + body);
+            MainActivity.this.toolMsg = shapeModeName(kind) + " " + r1(rw) + "x" + r1(rh);
+            MainActivity.this.postToolJson("/api/obj", body, "ObjShape", "KSZTALT FAIL");
+        }
+
+        /** v16 §5: two-finger pan/zoom takes over -> drop the shape preview in flight (nothing is posted).
+         *  The camera repaint that follows (camDirty) wipes the preview pixels, as in cancelArrowDrag(). */
+        private void cancelShapeDrag() {
+            if (!shapeDrag) return;
+            shapeDrag = false;
+            shapePainted = false;
+            shapeKind = SH_NONE;
+            shapePrevBox.setEmpty();
         }
 
         /** v16: GUM hit test in world coords: pick() first (notes/shapes/arrows/strokes), else the
@@ -3426,6 +3647,7 @@ public class MainActivity extends Activity {
             if (active) { end(lastX, lastY); if (board != null) board.strokeEnd(); pushUndo(curStrokeId); curStrokeId = 0L; }   // domknij kreske w toku
             cancelSelDrag();                                                          // v14: drop a SEL gesture in flight
             cancelArrowDrag();                                                        // v16: drop a STRZALKA preview in flight
+            cancelShapeDrag();                                                        // v16: drop a RECT/OWAL/LINIA preview in flight
             Log.i(TAG, "GESTURE start x=" + gLastX + " y=" + gLastY + " d=" + gLastDist);
         }
 

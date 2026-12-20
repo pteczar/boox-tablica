@@ -21,6 +21,7 @@ Covered:
 Tolerances: floats ±0.2.
 """
 import json
+import re
 import sys
 import threading
 import time
@@ -54,6 +55,17 @@ def post(path, obj=None, raw=None, timeout=5):
 def get_json(path, timeout=5):
     with urllib.request.urlopen(BASE + path, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def viewer_ver():
+    """UI version declared by the served viewer.html (invariant: stream ver == viewer VER; no literals)."""
+    try:
+        with urllib.request.urlopen(BASE + "/", timeout=3) as r:
+            html = r.read().decode("utf-8", "replace")
+        m = re.search(r"const VER = '([^']+)'", html)
+        return m.group(1) if m else None
+    except Exception:
+        return None
 
 
 def jobj(text):
@@ -146,7 +158,8 @@ def main():
     ver = wait_for(lambda: next((f for f in sse.frames if f.get("t") == "ver"), None))
     check("stream carries ver frame", ver is not None, ver)
     if ver:
-        check("ver is v16-20261220-ttools", ver.get("v") == "v16-20261220-ttools", ver.get("v"))
+        vv = viewer_ver()
+        check("ver == viewer VER (" + str(vv) + ")", bool(vv) and ver.get("v") == vv, ver.get("v"))
 
     # --- 2. tablet highlighter stroke ---
     hid_cid = "ht-" + stamp

@@ -64,11 +64,16 @@ import org.json.JSONObject;
  * NOTE for the other owners: the design doc prints a duplicate JSON key "w" on shapes (bbox width
  * and border width). A duplicate key cannot survive any JSON parser, so on the wire the bbox width
  * is "w" (x,y,w,h) and the shape border width is "bw" (arrows keep "w" = line width, as specified).
+ * #v17 shapes polish (design-select-move §5): every shape output (obj add/set frame, snapshot
+ * re-emission, GET /api/objects, board.json) carries the identical field set k,x,y,w,h,rev,c,bw,f
+ * (line: no f, rev 0/1; rect/ellipse: rev always 0). "rev" and "f" are line / rect+ellipse fields
+ * only — the other kind ignores them on add and set. Shape add/set clamp w,h to 20..4000 (line:
+ * w,h >= 0 and length >= 20), bw to 1..12 (default 2.0), f to 0..1 (default 0.15).
  */
 public class BoardServer {
     private static final String TAG = "ONYXSPIKE";
     /** Bump whenever assets/viewer.html changes: stale tabs compare it with their own VER and reload. */
-    public static final String UI_VERSION = "v16-20261220-ttools";
+    public static final String UI_VERSION = "v17-20261220-shapes";
 
     public interface HtmlSource { String html(); }
 
@@ -154,7 +159,7 @@ public class BoardServer {
     private static final float MAX_SHAPE_SIDE = 4_000f;   // #v14: shape w,h cap
     private static final float ARROW_MARGIN = 6f;         // #v14: an attached arrow end sits this far outside
     private static final float DEF_FILL = 0.15f;          // #v14: default shape fill alpha
-    private static final float MAX_FILL = 0.4f;           // #v14: fill alpha cap
+    private static final float MAX_FILL = 0.4f;           // fill alpha cap per design §0.4/§8.5 (both renderers clamp at 0.4)
     private static final float DEF_BORDER = 2f;           // #v14: default shape border width
     private static final float DEF_ARROW_W = 3f;          // #v14: default arrow line width
 
@@ -253,7 +258,7 @@ public class BoardServer {
         float x1, y1, x2, y2;       // arrow only
         String color = "#111111";
         float bw = DEF_BORDER;      // border width (shapes) / line width (arrow), clamp 1..12
-        float f = DEF_FILL;         // fill alpha, rect+ellipse only, clamp 0..0.4
+        float f = DEF_FILL;         // fill alpha, rect+ellipse only, clamp 0..1 (#v17)
         long attachA, attachB;      // arrow only: note/shape id or 0 (none)
     }
     /** #v14: objects in layer order (shapes in seq order, then arrows in seq order). History lock guards all. */
@@ -1259,12 +1264,12 @@ public class BoardServer {
     }
 
     /**
-     * #v14: geometry/style body of one object, shared by frames, GET /api/objects and board.json.
-     * Shapes: x,y,w,h (line: + rev), c, bw (border width), f (rect/ellipse only). Arrows: x1..y2,
-     * c, w (line width), attach{a,b}. {@code alwaysRev} emits rev:0 for rect/ellipse too (the list
-     * form of the design §1.4 / §8.2).
+     * #v14: geometry/style body of one object, shared by frames, GET /api/objects and board.json —
+     * so every shape output carries the SAME fields (design §5, #v17): x,y,w,h,rev,c,bw,f
+     * (line: rev 0/1, never f; rect/ellipse: rev always 0, f 0..1). Arrows: x1..y2, c, w (line
+     * width), attach{a,b}.
      */
-    private static void objGeomBody(StringBuilder b, Obj o, boolean alwaysRev) {
+    private static void objGeomBody(StringBuilder b, Obj o) {
         if ("arrow".equals(o.k)) {
             b.append(",\"x1\":"); num(b, o.x1);
             b.append(",\"y1\":"); num(b, o.y1);
@@ -1275,14 +1280,15 @@ public class BoardServer {
             b.append(",\"attach\":{\"a\":").append(o.attachA > 0L ? Long.toString(o.attachA) : "null")
                     .append(",\"b\":").append(o.attachB > 0L ? Long.toString(o.attachB) : "null").append('}');
         } else {
+            boolean line = "line".equals(o.k);
             b.append(",\"x\":"); num(b, o.x);
             b.append(",\"y\":"); num(b, o.y);
             b.append(",\"w\":"); num(b, o.w);
             b.append(",\"h\":"); num(b, o.h);
-            if (alwaysRev || "line".equals(o.k)) b.append(",\"rev\":").append(o.rev);
+            b.append(",\"rev\":").append(line ? (o.rev != 0 ? 1 : 0) : 0);   // #v17: rev is a line field
             b.append(",\"c\":\"").append(o.color).append('"');
             b.append(",\"bw\":"); num(b, o.bw);
-            if (!"line".equals(o.k)) b.append(String.format(Locale.US, ",\"f\":%.2f", o.f));
+            if (!line) b.append(String.format(Locale.US, ",\"f\":%.2f", o.f));   // line: no fill
         }
     }
 
@@ -1300,7 +1306,7 @@ public class BoardServer {
                 .append(",\"id\":").append(o.id)
                 .append(",\"uid\":\"").append(o.uid).append('"')          // uid is [A-Za-z0-9_-] only
                 .append(",\"pg\":").append(o.pg);
-        objGeomBody(b, o, false);
+        objGeomBody(b, o);
         if (cid != null && !cid.isEmpty() && !snap) b.append(",\"cid\":\"").append(cid).append('"');
         if (snap) b.append(",\"sn\":1");
         b.append('}');
@@ -1314,7 +1320,7 @@ public class BoardServer {
                 .append(",\"uid\":\"").append(o.uid).append('"')
                 .append(",\"pg\":").append(o.pg)
                 .append(",\"seq\":").append(o.seq);
-        objGeomBody(b, o, true);
+        objGeomBody(b, o);
         b.append('}');
     }
 
@@ -1706,10 +1712,13 @@ public class BoardServer {
                     nw = hasVal(j, "w") ? clampF(j.optDouble("w", o.w), MIN_SHAPE, MAX_SHAPE_SIDE, o.w) : o.w;
                     nh = hasVal(j, "h") ? clampF(j.optDouble("h", o.h), MIN_SHAPE, MAX_SHAPE_SIDE, o.h) : o.h;
                 }
-                int nrev = hasVal(j, "rev") ? (j.optInt("rev", o.rev) != 0 ? 1 : 0) : o.rev;
+                int nrev = (line && hasVal(j, "rev")) ? (j.optInt("rev", o.rev) != 0 ? 1 : 0) : o.rev;
                 float nbw = hasVal(j, "bw") ? clampF(j.optDouble("bw", o.bw), 1.0, 12.0, o.bw) : o.bw;
                 String nc = hasVal(j, "c") ? paletteHex(j.optString("c", o.color)) : o.color;
-                float nf = hasVal(j, "f") ? clampF(j.optDouble("f", o.f), 0.0, MAX_FILL, o.f) : o.f;
+                // #v17: f is a rect/ellipse field (a line has no fill); rev is a line field (rect/ellipse
+                // stay 0) — the other kind ignores the key instead of storing a meaningless value.
+                float nf = (!line && hasVal(j, "f")) ? clampF(j.optDouble("f", o.f), 0.0, MAX_FILL, o.f) : o.f;
+                if (!line) nrev = 0;
                 if (line && segLen(0f, 0f, nw, nh) < MIN_SHAPE) return OBJ_BAD;
                 if (Math.abs(nx - o.x) > 1e-4f || Math.abs(ny - o.y) > 1e-4f
                         || Math.abs(nw - o.w) > 1e-4f || Math.abs(nh - o.h) > 1e-4f
@@ -1764,7 +1773,9 @@ public class BoardServer {
                 o.h = clampF(j.optDouble("h", MIN_SHAPE), MIN_SHAPE, MAX_SHAPE_SIDE, MIN_SHAPE);
             }
             o.bw = clampF(j.optDouble("bw", DEF_BORDER), 1.0, 12.0, DEF_BORDER);
-            o.f = clampF(j.optDouble("f", DEF_FILL), 0.0, MAX_FILL, DEF_FILL);
+            // #v17: f (fill alpha, default 0.15, clamp 0..1) is a rect/ellipse field only — a line
+            // ignores it (Obj.f stays DEF_FILL and is never emitted for a line).
+            if (!"line".equals(k)) o.f = clampF(j.optDouble("f", DEF_FILL), 0.0, MAX_FILL, DEF_FILL);
         }
         long id, s;
         synchronized (history) {
@@ -2996,7 +3007,8 @@ public class BoardServer {
                 b.h = clampF(o.optDouble("h", MIN_SHAPE), MIN_SHAPE, MAX_SHAPE_SIDE, MIN_SHAPE);
             }
             b.bw = clampF(o.optDouble("bw", DEF_BORDER), 1.0, 12.0, DEF_BORDER);
-            b.f = clampF(o.optDouble("f", DEF_FILL), 0.0, MAX_FILL, DEF_FILL);
+            // #v17: f exists for rect/ellipse only; a line keeps the Obj default and never emits f
+            if (!"line".equals(k)) b.f = clampF(o.optDouble("f", DEF_FILL), 0.0, MAX_FILL, DEF_FILL);
         }
         return b;
     }

@@ -33,6 +33,7 @@ OBJ_TEST_RESTART=0 to skip it, OBJ_TEST_SERIAL / OBJ_TEST_ADB to override.
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -174,6 +175,17 @@ def get_json(path, timeout=5):
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
+def viewer_ver():
+    """UI version declared by the served viewer.html (invariant: stream ver == viewer VER; no literals)."""
+    try:
+        with urllib.request.urlopen(BASE + "/", timeout=3) as r:
+            html = r.read().decode("utf-8", "replace")
+        m = re.search(r"const VER = '([^']+)'", html)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
 def jobj(text):
     try:
         return json.loads(text) if text.startswith("{") else {}
@@ -241,7 +253,8 @@ def main():
     ver = wait_for(lambda: next((f for f in sse.frames if f.get("t") == "ver"), None))
     check("stream carries ver frame", ver is not None, ver)
     if ver:
-        check("ver is v16-20261220-ttools", ver.get("v") == "v16-20261220-ttools", ver.get("v"))
+        vv = viewer_ver()
+        check("ver == viewer VER (" + str(vv) + ")", bool(vv) and ver.get("v") == vv, ver.get("v"))
 
     # --- 0. GET /api/objects shape (and it is NOT swallowed by the /api/obj prefix) ---
     try:
@@ -780,8 +793,8 @@ def main():
             sse2 = SseReader()
             sse2.start()
             ver2 = wait_for(lambda: next((f for f in sse2.frames if f.get("t") == "ver"), None))
-            check("restart: stream ver is v16-20261220-ttools",
-                  bool(ver2) and ver2.get("v") == "v16-20261220-ttools",
+            check("restart: stream ver == viewer VER",
+                  bool(ver2) and ver2.get("v") == viewer_ver(),
                   ver2 and ver2.get("v"))
             sfa2 = wait_for(lambda: next((f for f in sse2.frames if f.get("t") == "obj"
                                           and f.get("op") == "add" and f.get("id") == aid

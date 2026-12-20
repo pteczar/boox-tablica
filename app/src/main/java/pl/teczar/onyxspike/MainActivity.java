@@ -140,7 +140,6 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         closeSession("pause");
-        if (boardClient != null) { boardClient.stop(); boardClient = null; }
         if (board != null) { board.stop(); board = null; }
         if (penReader != null) { penReader.shutdown(); penReader = null; }
         try { EpdController.setDisplayScheme(EpdController.SCHEME_NORMAL); } catch (Throwable ignore) {}
@@ -223,7 +222,6 @@ public class MainActivity extends Activity {
     };
     private PenReader penReader;
     private BoardServer board;
-    private BoardClient boardClient;
     private int boardPort = 0;
 
     /** #11: dialog with a QR code pointing at the viewer page. */
@@ -282,24 +280,23 @@ public class MainActivity extends Activity {
             boardPort = p;
             Log.i(TAG, "BOARD_URL http://" + localIp() + ":" + p + "/");
             if (surface != null) surface.notifyView();            // #16: widzowie startuja z widokiem tabletu
-            boardClient = new BoardClient("t", new BoardClient.Listener() {   // #24: kreski z przegladarek
-                @Override public void onStart(long id, float x, float y, int color, float w) {
-                    if (surface != null) surface.remoteStart(id, x, y, color, w);
+            board.setWebSink(new BoardServer.WebSink() {          // #27: in-process queue, no localhost SSE loop
+                @Override public void start(long id, float x, float y, int color, float w) {
+                    if (surface != null) surface.qStart(id, x, y, color, w);
                 }
-                @Override public void onPoint(long id, float x, float y) {
-                    if (surface != null) surface.remotePoint(id, x, y);
+                @Override public void point(long id, float x, float y) {
+                    if (surface != null) surface.qPoint(id, x, y);
                 }
-                @Override public void onEnd(long id) {
-                    if (surface != null) surface.remoteEnd(id);
+                @Override public void end(long id) {
+                    if (surface != null) surface.qEnd(id);
                 }
-                @Override public void onDelete(long[] ids) {
-                    if (surface != null) surface.remoteDelete(ids);
+                @Override public void del(long[] ids) {
+                    if (surface != null) surface.qDelete(ids);
                 }
-                @Override public void onClear() {
-                    if (surface != null) surface.remoteClear();
+                @Override public void clr() {
+                    if (surface != null) surface.qClear();
                 }
             });
-            boardClient.start(p);
         } catch (Throwable t) {
             Log.w(TAG, "BOARD_FAIL " + t);
         }
@@ -834,6 +831,52 @@ public class MainActivity extends Activity {
         private Thread renderThread;
         private volatile boolean renderRun = false;
 
+        // ---- #27: remote ink queue. Server threads only enqueue; the render loop drains, so the
+        //      bitmap is written by the pen thread and the render loop only (and not while the pen is down).
+        static final int RC_START = 0, RC_POINT = 1, RC_END = 2, RC_DEL = 3, RC_CLEAR = 4;
+        static final class RCmd {
+            int kind; long id; float x, y, w; int color; long[] ids;
+        }
+        final java.util.concurrent.ConcurrentLinkedQueue<RCmd> remoteQ = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        private long lastDrainMs = 0, lastRemotePushMs = 0;
+
+        void qStart(long id, float x, float y, int color, float w) {
+            RCmd c = new RCmd(); c.kind = RC_START; c.id = id; c.x = x; c.y = y; c.color = color; c.w = w; remoteQ.add(c);
+        }
+        void qPoint(long id, float x, float y) {
+            RCmd c = new RCmd(); c.kind = RC_POINT; c.id = id; c.x = x; c.y = y; remoteQ.add(c);
+        }
+        void qEnd(long id) {
+            RCmd c = new RCmd(); c.kind = RC_END; c.id = id; remoteQ.add(c);
+        }
+        void qDelete(long[] ids) {
+            RCmd c = new RCmd(); c.kind = RC_DEL; c.ids = ids; remoteQ.add(c);
+        }
+        void qClear() {
+            RCmd c = new RCmd(); c.kind = RC_CLEAR; remoteQ.add(c);
+        }
+
+        /** Applies queued remote ink with a 2 ms budget. Priority: pen. While writing: at most ~5 Hz. */
+        void drainRemote() {
+            if (remoteQ.isEmpty() || buffer == null) return;
+            long now = System.currentTimeMillis();
+            boolean writing = penDownNow;
+            if (writing ? (now - lastDrainMs < 200) : (now - lastDrainMs < 80)) return;
+            lastDrainMs = now;
+            long t0 = System.nanoTime();
+            while (!remoteQ.isEmpty() && System.nanoTime() - t0 < 2_000_000L) {
+                RCmd c = remoteQ.poll();
+                if (c == null) break;
+                try {
+                    if (c.kind == RC_START) remoteStart(c.id, c.x, c.y, c.color, c.w);
+                    else if (c.kind == RC_POINT) remotePoint(c.id, c.x, c.y);
+                    else if (c.kind == RC_END) remoteEnd(c.id);
+                    else if (c.kind == RC_DEL) remoteDelete(c.ids == null ? new long[0] : c.ids);
+                    else if (c.kind == RC_CLEAR) remoteClear();
+                } catch (Throwable t) { Log.w(TAG, "REMOTE_APPLY " + t); }
+            }
+        }
+
         /** Jeden watek renderujacy w rytmie panelu (~40 kl./s). Nadmiarowe punkty sa scalane, nie kolejkowane. */
         void startRenderLoop() {
             if (renderThread != null) return;
@@ -841,6 +884,7 @@ public class MainActivity extends Activity {
             renderThread = new Thread(() -> {
                 while (renderRun) {
                     try { Thread.sleep(PUSH ? 16 : 12); } catch (InterruptedException e) { break; }
+                    drainRemote();
                     if (PUSH) pushDirty();
                     else if (!dirtyNow.isEmpty()) postPartial();
                 }

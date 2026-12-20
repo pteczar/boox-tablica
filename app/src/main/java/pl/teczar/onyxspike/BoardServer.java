@@ -29,6 +29,17 @@ public class BoardServer {
 
     public interface HtmlSource { String html(); }
 
+    /** #27: in-process delivery of browser strokes to the tablet (no localhost SSE hop). */
+    public interface WebSink {
+        void start(long id, float x, float y, int color, float w);
+        void point(long id, float x, float y);
+        void end(long id);
+        void del(long[] ids);
+        void clr();
+    }
+    private volatile WebSink webSink;
+    public void setWebSink(WebSink s) { webSink = s; }
+
     private final int port;
     private final HtmlSource html;
     private volatile boolean running;
@@ -288,6 +299,8 @@ public class BoardServer {
             String frame = "{\"t\":\"del\",\"ids\":[" + out + "]}";
             enqueue(frame);
             Log.i(TAG, "WEB_DEL ids=" + out + " history=" + history.size());
+            WebSink ws = webSink;
+            if (ws != null) ws.del(kill.stream().mapToLong(Long::longValue).toArray());
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "WEB_DEL fail " + t);
@@ -331,6 +344,15 @@ public class BoardServer {
             }
             enqueue(String.format(Locale.US, "{\"t\":\"end\",\"id\":%d}", st.id));
             Log.i(TAG, "WEB_STROKE id=" + st.id + " pts=" + st.pts.size() + " history=" + history.size());
+            WebSink ws = webSink;
+            if (ws != null) {
+                ws.start(st.id, p0[0], p0[1], color, w);
+                for (int i = 1; i < st.pts.size(); i++) {
+                    float[] q = st.pts.get(i);
+                    ws.point(st.id, q[0], q[1]);
+                }
+                ws.end(st.id);
+            }
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "WEB_STROKE fail " + t);
@@ -341,6 +363,8 @@ public class BoardServer {
     public void clear() {
         synchronized (history) { history.clear(); cur = null; historyPoints = 0; }
         enqueue("{\"t\":\"clear\"}");
+        WebSink ws = webSink;
+        if (ws != null) ws.clr();
     }
 
     /** #16: visible world rectangle on the tablet, broadcast so viewers can follow the presenter. */

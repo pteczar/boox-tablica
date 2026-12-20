@@ -99,65 +99,58 @@
     if (followEl.checked) followEl.checked = false;
   }
 
-  // ---- mouse: drag to pan, wheel to zoom ----
-  let drag = null;
+  // ---- pointer input (mouse, pen, touch): one pointer pans, two pointers pinch ----
+  const ptrs = new Map();
+  let pinch = null;
+
+  function pinchState() {
+    const a = [...ptrs.values()];
+    if (a.length < 2) return null;
+    return {
+      d: Math.max(1, Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y)),
+      mx: (a[0].x + a[1].x) / 2,
+      my: (a[0].y + a[1].y) / 2
+    };
+  }
+
   cv.addEventListener('pointerdown', e => {
-    if (e.pointerType === 'touch') return;
-    cv.setPointerCapture(e.pointerId);
-    drag = { x: e.clientX, y: e.clientY };
+    e.preventDefault();
+    try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    pinch = ptrs.size >= 2 ? pinchState() : null;
   });
   cv.addEventListener('pointermove', e => {
-    if (!drag) return;
-    cam.tx += e.clientX - drag.x; cam.ty += e.clientY - drag.y;
-    drag.x = e.clientX; drag.y = e.clientY;
-    detachIfNeeded(); render();
+    const prev = ptrs.get(e.pointerId);
+    if (!prev) return;
+    if (ptrs.size === 1) {
+      cam.tx += e.clientX - prev.x;
+      cam.ty += e.clientY - prev.y;
+      ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      detachIfNeeded(); render();
+    } else {
+      ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const s = pinchState();
+      if (s && pinch) {
+        zoomAt(s.mx, s.my, s.d / pinch.d);
+        cam.tx += s.mx - pinch.mx; cam.ty += s.my - pinch.my;
+        detachIfNeeded(); render();
+      }
+      pinch = s;
+    }
   });
-  cv.addEventListener('pointerup', () => { drag = null; });
-  cv.addEventListener('pointercancel', () => { drag = null; });
+  function pointerEnd(e) {
+    ptrs.delete(e.pointerId);
+    pinch = ptrs.size >= 2 ? pinchState() : null;
+  }
+  cv.addEventListener('pointerup', pointerEnd);
+  cv.addEventListener('pointercancel', pointerEnd);
+  cv.addEventListener('lostpointercapture', pointerEnd);
+
   cv.addEventListener('wheel', e => {
     e.preventDefault();
     zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015));
     detachIfNeeded(); render();
   }, { passive: false });
-
-  // ---- touch: one finger pans, two fingers pan + pinch ----
-  const tmid = t => [(t[0].clientX + t[1].clientX) / 2, (t[0].clientY + t[1].clientY) / 2];
-  const tdist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
-  let pinch = null, touchDrag = null;
-  cv.addEventListener('touchstart', e => {
-    if (e.touches.length === 1) {
-      touchDrag = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-      pinch = null;
-    } else if (e.touches.length === 2) {
-      pinch = { d: tdist(e.touches), m: tmid(e.touches) };
-      touchDrag = null;
-      e.preventDefault();
-    }
-  }, { passive: false });
-  cv.addEventListener('touchmove', e => {
-    if (e.touches.length === 1 && touchDrag) {
-      const t = e.touches[0];
-      cam.tx += t.clientX - touchDrag.x;
-      cam.ty += t.clientY - touchDrag.y;
-      touchDrag = { x: t.clientX, y: t.clientY };
-      detachIfNeeded(); render();
-      e.preventDefault();
-    } else if (pinch && e.touches.length === 2) {
-      const m = tmid(e.touches), d = tdist(e.touches);
-      zoomAt(m[0], m[1], d / pinch.d);
-      cam.tx += m[0] - pinch.m[0]; cam.ty += m[1] - pinch.m[1];
-      pinch = { d, m };
-      detachIfNeeded(); render();
-      e.preventDefault();
-    }
-  }, { passive: false });
-  cv.addEventListener('touchend', e => {
-    pinch = null;
-    touchDrag = (e.touches.length === 1)
-      ? { x: e.touches[0].clientX, y: e.touches[0].clientY }   // 2 -> 1 finger: keep panning smoothly
-      : null;
-  });
-  cv.addEventListener('touchcancel', () => { pinch = null; touchDrag = null; });
 
   followEl.addEventListener('change', () => {
     if (followEl.checked && lastView) fitRect(lastView.x0, lastView.y0, lastView.x1, lastView.y1);

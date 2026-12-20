@@ -3,6 +3,9 @@ package pl.teczar.onyxspike;
 import android.util.Log;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -12,6 +15,8 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -40,11 +45,14 @@ import org.json.JSONObject;
  * (seq + ep + Last-Event-ID ring + snapshot, notes emitted before strokes), 500-note cap,
  * WebSink.notesChanged(); optional "a" (alpha) and "hl" on a stroke start, echoed on the start
  * frame and in the snapshot so translucent highlighter strokes survive a reconnect.
+ * #v13 persistence: optional boardDir -> board.json (schema v1: seq/ep/id high-water marks, camera,
+ * strokes with flat pts, notes), restored in start() before bind and saved debounced (2 s after the
+ * last mutation, 10 s ceiling) by one daemon thread through board.json.tmp + fsync + rename.
  */
 public class BoardServer {
     private static final String TAG = "ONYXSPIKE";
     /** Bump whenever assets/viewer.html changes: stale tabs compare it with their own VER and reload. */
-    public static final String UI_VERSION = "v12-20261220-notes";
+    public static final String UI_VERSION = "v13-20261220-persist";
 
     public interface HtmlSource { String html(); }
 
@@ -74,6 +82,8 @@ public class BoardServer {
 
     private final int port;
     private final HtmlSource html;
+    /** #v13: persistence directory; null = persistence off (the board lives in memory only). */
+    private final File boardDir;
     private volatile boolean running;
     private ServerSocket server;
     private long strokeId = 0;
@@ -100,6 +110,12 @@ public class BoardServer {
     private static final int RING_MAX = 2000;             // Last-Event-ID replay ring
     private static final int SNAP_CHUNK = 32 * 1024;      // snapshot build / flush size
     private static final int KEEPALIVE_MS = 15_000;       // keep-alive idle timeout + SSE ping
+    // ---- #v13 persistence tunables (design A2/A4/A5/A8) ----
+    private static final int BOARD_SCHEMA = 1;            // board.json schema version
+    private static final long MAX_BOARD_FILE = 32L * 1024L * 1024L;   // board.json load cap (32 MB)
+    private static final int MAX_LOAD_STROKES = 4_000;    // strokes kept on load (newest win)
+    private static final long SAVE_DEBOUNCE_MS = 2_000L;  // flush 2 s after the last mutation
+    private static final long SAVE_CEILING_MS = 10_000L;  // ... but at least every 10 s while dirty
 
     // ---- #v10 SSE state (guarded by synchronized (history), except the map below) ----
     private long seq = 0;                                 // last assigned persistent-frame seq (starts at 1)
@@ -150,6 +166,10 @@ public class BoardServer {
     private int historyPoints = 0;
     /** #16: last camera frame (visible world rect on the tablet) — replayed right after the snapshot. */
     private volatile String viewJson;
+    /** #v13: camera triple (design A2: screen = pan + world*scale); saved as "cam" in board.json. */
+    private volatile float camX = 0f, camY = 0f, camS = 1f;
+    /** #v13: right/bottom of the last setView world rect (0,0 = never set); saved as cam.x1/cam.y1. */
+    private volatile float viewX1 = 0f, viewY1 = 0f;
     /** #28: live batched protocol — cid -> id and strokes still receiving points. */
     private final HashMap<String, Long> cidToId = new HashMap<>();
     private final HashMap<Long, Stroke> liveWeb = new HashMap<>();
@@ -178,12 +198,43 @@ public class BoardServer {
     private long notesSinkMs = 0L;              // time of the last notesChanged() call
     private boolean notesSinkPending = false;   // a change was coalesced away and still has to fire
 
+    // ---- #v13 persistence state: saveLock guards the debounce/ceiling timers, saveIO serializes disk I/O ----
+    private final Object saveLock = new Object();
+    private final Object saveIO = new Object();
+    private boolean saveDirty = false;          // mutation since the last successful flush
+    private boolean saveUrgent = false;         // saveAsync(): flush now, skip the debounce
+    private long saveGen = 0L;                  // bumped by every mutation (saveNow never clears newer dirt)
+    private long saveFirstDirtyMs = 0L;         // first dirty moment (ceiling anchor)
+    private long saveLastMutMs = 0L;            // last mutation (debounce anchor)
+    private volatile Thread saveThread;
+
+    /** Persistence off: the board lives in memory only (old 2-arg call sites, tests). */
     public BoardServer(int port, HtmlSource html) {
+        this(port, html, null);
+    }
+
+    /**
+     * #v13: with a board directory the board is loaded from board.json in start() (before bind, so
+     * the first snapshot already carries it) and saved back debounced from one daemon thread.
+     * boardDir == null keeps the plain in-memory behaviour.
+     */
+    public BoardServer(int port, HtmlSource html, File boardDir) {
         this.port = port;
         this.html = html;
+        this.boardDir = boardDir;
+        ensureBoardDirs();                      // board/, assets/, tmp/ (assets+tmp reserved for #21)
     }
 
     public int start() {
+        // #v13: restore the board BEFORE bind, so the very first snapshot already contains it
+        if (boardDir != null) {
+            ensureBoardDirs();
+            try {
+                loadBoard(boardDir);
+            } catch (Throwable t) {
+                Log.w(TAG, "LOAD_FAIL " + t);       // corrupt/missing board: never crash, start empty
+            }
+        }
         try {
             server = new ServerSocket();
             server.setReuseAddress(true);
@@ -193,6 +244,7 @@ public class BoardServer {
             return -1;
         }
         running = true;
+        startSaveThread();                              // #v13: single daemon writer for board.json
         Thread accept = new Thread(this::acceptLoop, "board-accept");
         accept.setDaemon(true);
         accept.start();
@@ -595,6 +647,7 @@ public class BoardServer {
             long s = ++seq;
             pushLocked(s, endJson(s, strokeId));
         }
+        scheduleFlush();                                // #v13: pen-up ends a stroke -> debounced save
         if (strokeId % 10 == 0) {
             Log.i(TAG, "STREAM strokes=" + strokeId + " clients=" + clients.size()
                     + " dropped=" + dropped.get() + " history=" + history.size() + " pts=" + historyPoints);
@@ -871,6 +924,7 @@ public class BoardServer {
                 }
                 if (full) return null;                                      // 507 notes_full
                 if (touched) notesToSink();                                 // throttled, outside the lock
+                if (touched) scheduleFlush();                               // #v13: a new/updated note is persisted
                 Log.i(TAG, "NOTE_ADD id=" + nid + " uid=" + uid + " len=" + text.length() + " notes=" + count);
                 return "{\"ok\":true,\"id\":" + nid + "}";
             }
@@ -918,6 +972,7 @@ public class BoardServer {
                 }
                 if (!changed) return "{\"ok\":true}";
                 notesToSink();
+                scheduleFlush();                                            // #v13: note set is persisted
                 Log.i(TAG, "NOTE_SET id=" + id + " uid=" + uid + " notes=" + count);
                 return "{\"ok\":true}";
             }
@@ -949,6 +1004,7 @@ public class BoardServer {
                 }
                 if (out.length() == 0) return "{\"ok\":true}";              // unknown ids: ignored, no frame
                 notesToSink();
+                scheduleFlush();                                            // #v13: note del is persisted
                 Log.i(TAG, "NOTE_DEL ids=" + out + " uid=" + uid + " notes=" + count);
                 return "{\"ok\":true}";
             }
@@ -1208,6 +1264,7 @@ public class BoardServer {
                     }
                 }
                 if (!wasLive) return 0;                                 // already ended or orphan-swept
+                scheduleFlush();                                        // #v13: web stroke finished -> save
                 WebSink ws = webSink;
                 if (ws != null) ws.end(id);
                 Log.i(TAG, "EV_END id=" + id + " pts=" + (st != null ? st.pts.size() : -1));
@@ -1254,6 +1311,7 @@ public class BoardServer {
                 }
             }
             if (out.length() == 0) return true;
+            scheduleFlush();                                    // #v13: deletions are persisted
             Log.i(TAG, "WEB_DEL ids=" + out + " history=" + history.size());
             WebSink ws = webSink;
             if (ws != null) ws.del(kill.stream().mapToLong(Long::longValue).toArray());
@@ -1309,6 +1367,7 @@ public class BoardServer {
                 long es = ++seq;
                 pushLocked(es, endJson(es, st.id));
             }
+            scheduleFlush();                                    // #v13: a finished web stroke is persisted
             Log.i(TAG, "WEB_STROKE id=" + st.id + " pts=" + st.pts.size() + " history=" + history.size());
             WebSink ws = webSink;
             if (ws != null) {
@@ -1333,6 +1392,7 @@ public class BoardServer {
             long s = ++seq;
             pushLocked(s, String.format(Locale.US, "{\"t\":\"clear\",\"seq\":%d,\"ep\":%d}", s, epoch));
         }
+        scheduleFlush();                                // #v13: a clear must survive a restart
         WebSink ws = webSink;
         if (ws != null) ws.clr();
     }
@@ -1342,13 +1402,27 @@ public class BoardServer {
         String j = String.format(Locale.US,
                 "{\"t\":\"view\",\"x0\":%.1f,\"y0\":%.1f,\"x1\":%.1f,\"y1\":%.1f}", x0, y0, x1, y1);
         viewJson = j;
+        camX = x0; camY = y0; viewX1 = x1; viewY1 = y1;   // #v13: the last view rect is the saved camera
         broadcastEphemeral(j);                         // #v10: view is ephemeral (no seq, not in ring)
+        scheduleFlush();                               // #v13: camera change -> debounced save
     }
+
+    /** #v13: tablet camera triple (design D): screen = pan + world*scale; saved as board.json "cam". */
+    public void setCamera(float panX, float panY, float scale) {
+        float s = (scale > 0f && !Float.isInfinite(scale)) ? scale : 1f;
+        boolean changed = panX != camX || panY != camY || s != camS;
+        camX = panX; camY = panY; camS = s;
+        if (changed) scheduleFlush();
+    }
+
+    /** #v13: {panX, panY, scale} restored from board.json, for MainActivity to re-apply after start(). */
+    public float[] getCamera() { return new float[]{camX, camY, camS}; }
 
     public int clientCount() { return clients.size(); }
 
     public void stop() {
         running = false;
+        synchronized (saveLock) { saveLock.notifyAll(); }   // #v13: wake the save thread (it exits after a pending flush)
         try { if (server != null) server.close(); } catch (Throwable ignore) { }
         for (SseClient c : clients) {
             c.dead = true;
@@ -1473,6 +1547,7 @@ public class BoardServer {
                 Log.i(TAG, "EV_END id=" + id + " pts=" + (st != null ? st.pts.size() : -1) + " orphan=1");
             }
         }
+        scheduleFlush();                                // #v13: orphan-ended strokes are complete strokes
         WebSink ws = webSink;
         if (ws != null) for (Long id : dead) ws.end(id);
     }
@@ -1511,5 +1586,453 @@ public class BoardServer {
             broadcastEphemeral("{\"t\":\"cur\",\"uid\":\"" + uid + "\",\"gone\":1}");   // uid already sanitized
         }
         Log.i(TAG, "CUR_GONE n=" + dead.size());
+    }
+
+    // ---- #v13: persistence (design §A) ----
+
+    /** #v13: board/ plus assets/ and tmp/ under the app files dir; idempotent. */
+    private void ensureBoardDirs() {
+        if (boardDir == null) return;
+        if (!boardDir.isDirectory() && !boardDir.mkdirs() && !boardDir.isDirectory()) {
+            Log.w(TAG, "BOARD_DIR fail " + boardDir);
+            return;
+        }
+        File assets = new File(boardDir, "assets");
+        if (!assets.isDirectory() && !assets.mkdirs() && !assets.isDirectory())
+            Log.w(TAG, "BOARD_DIR fail " + assets);
+        File tmpd = new File(boardDir, "tmp");
+        if (!tmpd.isDirectory() && !tmpd.mkdirs() && !tmpd.isDirectory())
+            Log.w(TAG, "BOARD_DIR fail " + tmpd);
+    }
+
+    /** #v13: starts the single daemon writer thread (no-op without a board directory). */
+    private void startSaveThread() {
+        if (boardDir == null) return;
+        Thread t = saveThread;
+        if (t != null && t.isAlive()) return;
+        t = new Thread(this::saveLoop, "board-save");
+        t.setDaemon(true);
+        saveThread = t;
+        t.start();
+    }
+
+    /** #v13: monotonic milliseconds for the debounce/ceiling timers (wall-clock changes cannot skew them). */
+    private static long nowMs() { return System.nanoTime() / 1_000_000L; }
+
+    /**
+     * #v13: marks the board dirty and anchors the flush deadline (design §A5): 2 s after the last
+     * mutation, and at least every 10 s while mutations keep arriving (ceiling). No I/O at all, so
+     * it is safe on the pen thread, on the HTTP threads and under the history lock. Never called
+     * for a live point — only stroke end, note change, del, clear, orphan end and the camera.
+     */
+    private void scheduleFlush() {
+        if (boardDir == null) return;
+        synchronized (saveLock) {
+            long now = nowMs();
+            saveGen++;
+            if (!saveDirty) { saveDirty = true; saveFirstDirtyMs = now; }
+            saveLastMutMs = now;
+            saveLock.notifyAll();
+        }
+    }
+
+    /**
+     * #v13: save-thread body — the only writer besides saveNow(). Waits for the debounce/ceiling
+     * deadline, then writes board.json. A failed write keeps the board dirty and retries after the
+     * ceiling (design §C2: the old file survives, RAM keeps working).
+     */
+    private void saveLoop() {
+        while (true) {
+            synchronized (saveLock) {
+                if (!saveDirty) {
+                    if (!running) return;
+                    try { saveLock.wait(1000L); } catch (InterruptedException e) { return; }
+                    continue;
+                }
+                long now = nowMs();
+                long deadline = (!running || saveUrgent) ? now
+                        : Math.min(saveLastMutMs + SAVE_DEBOUNCE_MS, saveFirstDirtyMs + SAVE_CEILING_MS);
+                if (deadline > now) {
+                    try { saveLock.wait(Math.min(deadline - now, 5000L)); }
+                    catch (InterruptedException e) { return; }
+                    continue;
+                }
+                saveDirty = false;
+                saveUrgent = false;
+            }
+            boolean ok;
+            synchronized (saveIO) { ok = flushToDisk(); }
+            if (!ok) {
+                synchronized (saveLock) {
+                    long now = nowMs();
+                    if (!saveDirty) {
+                        saveDirty = true;
+                        saveFirstDirtyMs = now;
+                        saveLastMutMs = now + (SAVE_CEILING_MS - SAVE_DEBOUNCE_MS);   // retry after the ceiling
+                    }
+                    saveLock.notifyAll();
+                }
+            }
+        }
+    }
+
+    /**
+     * #v13: synchronous flush to board.json (design §A5) — used from MainActivity.onPause(). Waits
+     * for the save thread's current write (saveIO), so two writers never race on the same file.
+     */
+    public void saveNow() {
+        if (boardDir == null) return;
+        long gen;
+        synchronized (saveLock) { gen = saveGen; }
+        boolean ok;
+        synchronized (saveIO) { ok = flushToDisk(); }
+        synchronized (saveLock) {
+            if (ok) {
+                if (saveGen == gen) { saveDirty = false; saveUrgent = false; }   // nothing newer arrived meanwhile
+            } else if (!saveDirty) {
+                saveDirty = true;
+                saveFirstDirtyMs = nowMs();
+                saveLastMutMs = nowMs();
+            }
+            saveLock.notifyAll();
+        }
+    }
+
+    /** #v13: requests an immediate background flush (no debounce); never blocks the caller. */
+    public void saveAsync() {
+        if (boardDir == null) return;
+        synchronized (saveLock) {
+            long now = nowMs();
+            saveGen++;
+            if (!saveDirty) { saveDirty = true; saveFirstDirtyMs = now; }
+            saveLastMutMs = now;
+            saveUrgent = true;
+            saveLock.notifyAll();
+        }
+    }
+
+    /**
+     * #v13: one atomic write of the board snapshot (design §A4): serialize under the history lock
+     * (no I/O), write UTF-8 to board.json.tmp, flush + fsync, then rename over board.json. On any
+     * error the tmp file is deleted and the old board.json is kept. Caller holds saveIO.
+     */
+    private boolean flushToDisk() {
+        if (boardDir == null) return true;
+        String json;
+        int nStrokes, nNotes;
+        synchronized (history) {
+            json = serializeBoardLocked();
+            nStrokes = history.size();
+            nNotes = notes.size();
+        }
+        byte[] data = json.getBytes(StandardCharsets.UTF_8);
+        File tmp = new File(boardDir, "board.json.tmp");
+        File dst = new File(boardDir, "board.json");
+        try {
+            if (!boardDir.isDirectory()) boardDir.mkdirs();
+            FileOutputStream fos = new FileOutputStream(tmp, false);
+            try {
+                fos.write(data);
+                fos.flush();
+                fos.getFD().sync();
+            } finally {
+                try { fos.close(); } catch (Throwable ignore) { }
+            }
+            boolean renamed = tmp.renameTo(dst);           // POSIX: atomic replace of the old file
+            if (!renamed && dst.exists() && dst.delete()) {
+                renamed = tmp.renameTo(dst);               // Windows-style rename: target must be gone first
+            }
+            if (!renamed) {
+                Log.w(TAG, "SAVE_FAIL rename " + tmp);
+                try { tmp.delete(); } catch (Throwable ignore) { }
+                return false;
+            }
+            Log.i(TAG, "SAVE_OK strokes=" + nStrokes + " notes=" + nNotes + " bytes=" + data.length);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "SAVE_FAIL " + t);
+            try { tmp.delete(); } catch (Throwable ignore) { }
+            return false;
+        }
+    }
+
+    /**
+     * #v13: board.json schema v1 (design §A2) of the current state — copies only, no I/O. Caller
+     * holds the history lock. Flat pts arrays, coords rounded to 0.1, pressure is not persisted;
+     * "o" keeps the stroke origin, "items" is reserved for #21 and always empty in v1.
+     */
+    private String serializeBoardLocked() {
+        StringBuilder b = new StringBuilder(512 + historyPoints * 14);
+        b.append("{\"v\":").append(BOARD_SCHEMA)
+                .append(",\"seq\":").append(seq)
+                .append(",\"ep\":").append(epoch)
+                .append(",\"id\":").append(strokeId)
+                .append(",\"cam\":{\"x\":");
+        num(b, camX);
+        b.append(",\"y\":"); num(b, camY);
+        b.append(",\"s\":"); num(b, camS);
+        if (viewX1 > camX && viewY1 > camY) {          // extra: the visible world rect, for an exact view restore
+            b.append(",\"x1\":"); num(b, viewX1);
+            b.append(",\"y1\":"); num(b, viewY1);
+        }
+        b.append("},\"strokes\":[");
+        boolean first = true;
+        for (Stroke st : history) {
+            if (st.pts.isEmpty()) continue;
+            if (!first) b.append(',');
+            first = false;
+            b.append("{\"id\":").append(st.id)
+                    .append(",\"uid\":").append(jsonStr(st.uid))
+                    .append(",\"o\":").append(jsonStr(st.origin == null ? "t" : st.origin))
+                    .append(",\"c\":\"").append(String.format(Locale.US, "#%06X", st.color & 0xFFFFFF)).append('"')
+                    .append(",\"w\":"); num(b, st.width);
+            b.append(",\"pg\":").append(st.page)
+                    .append(",\"a\":"); num(b, st.alpha);
+            b.append(",\"hl\":").append(st.highlighter ? 1 : 0).append(",\"pts\":[");
+            for (int i = 0; i < st.pts.size(); i++) {
+                float[] p = st.pts.get(i);
+                if (i > 0) b.append(',');
+                num(b, p[0]); b.append(','); num(b, p[1]);
+            }
+            b.append("]}");
+        }
+        b.append("],\"notes\":[");
+        first = true;
+        for (Note n : notes) {
+            if (!first) b.append(',');
+            first = false;
+            b.append("{\"id\":").append(n.id)
+                    .append(",\"uid\":").append(jsonStr(n.uid))
+                    .append(",\"pg\":").append(n.pg)
+                    .append(",\"seq\":").append(n.seq)
+                    .append(",\"x\":"); num(b, n.x);
+            b.append(",\"y\":"); num(b, n.y);
+            b.append(",\"w\":"); num(b, n.w);
+            b.append(",\"h\":"); num(b, n.h);
+            b.append(",\"c\":").append(jsonStr(n.color))
+                    .append(",\"text\":").append(jsonStr(n.text));
+            if (n.cid != null && n.cid.length() > 0) b.append(",\"cid\":").append(jsonStr(n.cid));
+            b.append('}');
+        }
+        b.append("],\"items\":[]}");
+        return b.toString();
+    }
+
+    /** #v13: JSON number rounded to 0.1 world units; NaN/inf -> 0.0 (never emits NaN or -0.0). */
+    private static void num(StringBuilder b, float v) {
+        if (Float.isNaN(v) || Float.isInfinite(v)) v = 0f;
+        float r = Math.round(v * 10f) / 10f;
+        if (r == 0f) { b.append("0.0"); return; }
+        b.append(Float.toString(r));
+    }
+
+    /**
+     * #v13: reads board.json (or board.json.tmp after a crash between write and rename) and
+     * restores strokes, notes, the seq/epoch/id high-water marks and the camera. Tolerant by
+     * design: missing, oversized or corrupt files start an empty board, malformed entries are
+     * dropped, and nothing here throws into start(). Called from start() BEFORE bind, so the very
+     * first snapshot already contains the restored board. The replay ring stays empty, so a
+     * reconnecting viewer always gets a full snapshot.
+     */
+    private boolean loadBoard(File dir) {
+        if (dir == null) return false;
+        JSONObject root = readBoardFile(new File(dir, "board.json"));
+        if (root != null && root.optInt("v", 0) != BOARD_SCHEMA) {
+            Log.w(TAG, "LOAD_FAIL v=" + root.optInt("v", 0) + " file=board.json");
+            root = null;
+        }
+        if (root == null) {
+            root = readBoardFile(new File(dir, "board.json.tmp"));     // crash between write and rename
+            if (root != null && root.optInt("v", 0) != BOARD_SCHEMA) root = null;
+        }
+        if (root == null) {
+            Log.i(TAG, "LOAD_EMPTY dir=" + dir);
+            return false;
+        }
+        ArrayList<Stroke> hs = new ArrayList<>();
+        ArrayList<Note> ns = new ArrayList<>();
+        long maxId = 0L, maxNoteSeq = 0L;
+        int droppedStrokes = 0, droppedNotes = 0;
+        JSONArray sa = root.optJSONArray("strokes");
+        if (sa != null) {
+            for (int i = 0; i < sa.length(); i++) {
+                JSONObject o = sa.optJSONObject(i);
+                Stroke st = o == null ? null : parseStroke(o);
+                if (st == null) { droppedStrokes++; continue; }
+                hs.add(st);
+                if (st.id > maxId) maxId = st.id;
+            }
+        }
+        JSONArray na = root.optJSONArray("notes");
+        if (na != null) {
+            for (int i = 0; i < na.length(); i++) {
+                JSONObject o = na.optJSONObject(i);
+                Note n = o == null ? null : parseNote(o);
+                if (n == null) { droppedNotes++; continue; }
+                ns.add(n);
+                if (n.id > maxId) maxId = n.id;
+                if (n.seq > maxNoteSeq) maxNoteSeq = n.seq;
+            }
+        }
+        Collections.sort(ns, new Comparator<Note>() {                  // insertion order == add seq order
+            @Override public int compare(Note a, Note b) { return Long.compare(a.seq, b.seq); }
+        });
+        int overStrokes = 0;
+        while (hs.size() > MAX_LOAD_STROKES) { hs.remove(0); overStrokes++; }
+        int hpts = 0;
+        for (Stroke st : hs) hpts += st.pts.size();
+        float cx = 0f, cy = 0f, cs = 1f, rx1 = 0f, ry1 = 0f;
+        String vj = null;
+        JSONObject cam = root.optJSONObject("cam");
+        if (cam != null) {
+            cx = clampCoord(cam.optDouble("x", 0.0));
+            cy = clampCoord(cam.optDouble("y", 0.0));
+            double s = cam.optDouble("s", 1.0);
+            cs = (s > 0.0 && !Double.isInfinite(s)) ? (float) s : 1f;
+            double vx = cam.optDouble("x1", Double.NaN);
+            double vy = cam.optDouble("y1", Double.NaN);
+            if (vx > cx && vy > cy) {                                  // the visible rect came back too
+                rx1 = (float) vx;
+                ry1 = (float) vy;
+                vj = String.format(Locale.US,
+                        "{\"t\":\"view\",\"x0\":%.1f,\"y0\":%.1f,\"x1\":%.1f,\"y1\":%.1f}", cx, cy, rx1, ry1);
+            }
+        }
+        int applied = 0;
+        synchronized (history) {
+            history.clear();
+            history.addAll(hs);
+            historyPoints = hpts;
+            cur = null;
+            notes.clear();
+            noteById.clear();
+            noteCidToId.clear();
+            for (Note n : ns) {
+                if (applied >= MAX_NOTES) { droppedNotes++; continue; }
+                if (noteById.containsKey(Long.valueOf(n.id))) { droppedNotes++; continue; }
+                notes.add(n);
+                noteById.put(Long.valueOf(n.id), n);
+                if (n.cid != null && !n.cid.isEmpty() && noteCidToId.size() < 1024)
+                    noteCidToId.put(n.cid, Long.valueOf(n.id));
+                applied++;
+            }
+            strokeId = Math.max(Math.max(0L, root.optLong("id", 0L)), maxId);
+            seq = Math.max(Math.max(0L, root.optLong("seq", 0L)), maxNoteSeq);
+            epoch = Math.max(1, root.optInt("ep", 1));
+            ring.clear();                          // no ring after a restart: a new client gets the full snapshot
+            cidToId.clear();
+            liveWeb.clear();
+            camX = cx; camY = cy; camS = cs;
+            viewX1 = rx1; viewY1 = ry1;
+            if (vj != null) viewJson = vj;
+            trimHistoryLocked();                   // MAX_POINTS is enforced on load too
+        }
+        int trimmed = overStrokes + (hs.size() - history.size());
+        if (trimmed > 0) Log.i(TAG, "LOAD_TRIM strokes=" + trimmed);
+        Log.i(TAG, "LOAD_OK strokes=" + history.size() + " pts=" + historyPoints + " notes=" + notes.size()
+                + " seq=" + seq + " ep=" + epoch + " id=" + strokeId
+                + " dropped=" + droppedStrokes + " notesDropped=" + droppedNotes);
+        return true;
+    }
+
+    /**
+     * #v13: reads one JSON board file; null when it is missing, empty, larger than 32 MB or not
+     * parseable (the caller then tries board.json.tmp, then an empty board). Never throws.
+     */
+    private static JSONObject readBoardFile(File f) {
+        if (f == null) return null;
+        try {
+            if (!f.isFile()) return null;
+            long len = f.length();
+            if (len <= 0L || len > MAX_BOARD_FILE) {
+                Log.w(TAG, "LOAD_FAIL size=" + len + " file=" + f.getName());
+                return null;
+            }
+            byte[] data = new byte[(int) len];
+            int off = 0;
+            FileInputStream in = new FileInputStream(f);
+            try {
+                while (off < data.length) {
+                    int n = in.read(data, off, data.length - off);
+                    if (n < 0) break;
+                    off += n;
+                }
+            } finally {
+                try { in.close(); } catch (Throwable ignore) { }
+            }
+            if (off <= 0) return null;
+            return new JSONObject(new String(data, 0, off, StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            Log.w(TAG, "LOAD_FAIL file=" + f.getName() + " " + t);
+            return null;
+        }
+    }
+
+    /**
+     * #v13: one stroke from board.json -> Stroke; null when the entry is malformed (dropped, never
+     * fatal). Pressure is not persisted (design §A2): loaded points carry the neutral 0.5.
+     */
+    private static Stroke parseStroke(JSONObject o) {
+        long id = o.optLong("id", 0L);
+        if (id <= 0L) return null;
+        JSONArray pts = o.optJSONArray("pts");
+        if (pts == null || pts.length() < 2) return null;
+        Stroke st = new Stroke();
+        st.id = id;
+        st.uid = sanitizeUid(o.optString("uid", ""));
+        String org = o.optString("o", "");
+        if ("w".equals(org)) st.origin = "w";
+        else if ("t".equals(org)) st.origin = "t";
+        else st.origin = (!st.uid.isEmpty() && !"t".equals(st.uid)) ? "w" : "t";   // legacy: uid == origin
+        st.color = parseColorHex(o.optString("c", ""), 0xFF111111);
+        st.width = clampF(o.optDouble("w", 3.0), 0.1, 200.0, 3.0);
+        st.page = Math.max(0, o.optInt("pg", 0));
+        st.alpha = clampAlpha(o.optDouble("a", 1.0));
+        st.highlighter = optHl(o);
+        int pairs = pts.length() / 2;
+        for (int i = 0; i < pairs; i++) {
+            double x = pts.optDouble(i * 2, Double.NaN);
+            double y = pts.optDouble(i * 2 + 1, Double.NaN);
+            if (Double.isNaN(x) || Double.isNaN(y) || Double.isInfinite(x) || Double.isInfinite(y)) continue;
+            st.pts.add(new float[]{(float) x, (float) y, 0.5f});
+        }
+        return st.pts.isEmpty() ? null : st;
+    }
+
+    /** #v13: one sticky note from board.json; null when the entry is malformed (dropped, never fatal). */
+    private static Note parseNote(JSONObject o) {
+        long id = o.optLong("id", 0L);
+        if (id <= 0L) return null;
+        Note n = new Note();
+        n.id = id;
+        n.uid = sanitizeUid(o.optString("uid", ""));
+        n.pg = Math.max(0, o.optInt("pg", 0));
+        n.seq = Math.max(0L, o.optLong("seq", 0L));
+        n.x = clampCoord(o.optDouble("x", 0.0));
+        n.y = clampCoord(o.optDouble("y", 0.0));
+        n.w = clampF(o.optDouble("w", 240.0), 80.0, 1200.0, 240.0);
+        n.h = clampF(o.optDouble("h", 120.0), 40.0, 2000.0, 120.0);
+        n.color = paletteHex(o.optString("c", "#111111"));
+        n.text = sanitizeNoteText(o.optString("text", ""));
+        n.cid = optCid(o);
+        return n;
+    }
+
+    /** #v13: "#RRGGBB" -> opaque ARGB, or def when the string is not a 6-digit hex colour. */
+    private static int parseColorHex(String s, int def) {
+        if (s == null) return def;
+        String h = s.trim();
+        if (h.startsWith("#")) h = h.substring(1);
+        if (h.length() != 6) return def;
+        for (int i = 0; i < 6; i++) {
+            char c = h.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return def;
+        }
+        try {
+            return 0xFF000000 | (int) Long.parseLong(h, 16);
+        } catch (Throwable t) {
+            return def;
+        }
     }
 }

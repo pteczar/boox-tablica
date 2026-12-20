@@ -181,7 +181,11 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         closeSession("pause");
-        if (board != null) { board.stop(); board = null; }
+        if (board != null) {
+            try { board.saveNow(); } catch (Throwable t) { Log.w(TAG, "BOARD_SAVE fail " + t); }
+            board.stop();
+            board = null;
+        }
         if (penReader != null) { penReader.shutdown(); penReader = null; }
         try { EpdController.setDisplayScheme(EpdController.SCHEME_NORMAL); } catch (Throwable ignore) {}
         stopPen();
@@ -317,7 +321,11 @@ public class MainActivity extends Activity {
             final String html = bos.toString("UTF-8")
                     .replace("{{W}}", String.valueOf(surface.getWidth()))
                     .replace("{{H}}", String.valueOf(surface.getHeight()));
-            board = new BoardServer(8080, () -> html);
+            java.io.File boardDir = new java.io.File(getFilesDir(), "board");
+            if (!boardDir.isDirectory() && !boardDir.mkdirs()) {
+                Log.w(TAG, "BOARD_DIR fail " + boardDir);
+            }
+            board = new BoardServer(8080, () -> html, boardDir);
             int p = board.start();
             boardPort = p;
             Log.i(TAG, "BOARD_URL http://" + localIp() + ":" + p + "/");

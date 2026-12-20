@@ -25,7 +25,7 @@ import org.json.JSONObject;
 public class BoardServer {
     private static final String TAG = "ONYXSPIKE";
     /** Bump whenever assets/viewer.html changes: stale tabs compare it with their own VER and reload. */
-    public static final String UI_VERSION = "v8-20261220-echo-fix";
+    public static final String UI_VERSION = "v9-20261220-live-ev";
 
     public interface HtmlSource { String html(); }
 
@@ -63,6 +63,9 @@ public class BoardServer {
     private int historyPoints = 0;
     /** #16: last camera frame (visible world rect on the tablet) — replayed right after the snapshot. */
     private volatile String viewJson;
+    /** #28: live batched protocol — cid -> id and strokes still receiving points. */
+    private final java.util.HashMap<String, Long> cidToId = new java.util.HashMap<>();
+    private final java.util.HashMap<Long, Stroke> liveWeb = new java.util.HashMap<>();
 
     public BoardServer(int port, HtmlSource html) {
         this.port = port;
@@ -119,7 +122,7 @@ public class BoardServer {
             }
 
             // #24/#25: strokes drawn in a browser arrive as one JSON POST (world coords); /api/del erases strokes
-            if (path.startsWith("/api/stroke") || path.startsWith("/api/del")) {
+            if (path.startsWith("/api/stroke") || path.startsWith("/api/del") || path.startsWith("/api/ev")) {
                 if (contentLength > 4_000_000) contentLength = 4_000_000;
                 char[] buf = new char[Math.max(0, contentLength)];
                 int got = 0;
@@ -129,7 +132,9 @@ public class BoardServer {
                     got += n;
                 }
                 String payload = new String(buf, 0, got);
-                boolean ok = path.startsWith("/api/del") ? acceptDel(payload) : acceptWebStroke(payload);
+                boolean ok = path.startsWith("/api/del") ? acceptDel(payload)
+                        : path.startsWith("/api/ev") ? acceptEv(payload)
+                        : acceptWebStroke(payload);
                 OutputStream o = s.getOutputStream();
                 o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n"
                         + "Content-Length: 2\r\nConnection: close\r\n\r\n" + (ok ? "ok" : "no")).getBytes(StandardCharsets.UTF_8));
@@ -274,6 +279,98 @@ public class BoardServer {
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * #28: live batched stroke protocol (/api/ev). One JSON per request:
+     *   {"t":"s","cid":..,"pg":0,"c":"#..","w":..,"pts":[[x,y],..]}   start (idempotent per cid)
+     *   {"t":"p","cid":..,"off":N,"pts":[[x,y],..]}                   delta (off = points already sent)
+     *   {"t":"e","cid":..}                                             end
+     */
+    private synchronized boolean acceptEv(String body) {
+        try {
+            JSONObject j = new JSONObject(body);
+            String t = j.optString("t", "");
+            String cid = j.optString("cid", "");
+            if (cid.isEmpty()) return false;
+            JSONArray pts = j.optJSONArray("pts");
+            if ("s".equals(t)) {
+                Long known = cidToId.get(cid);
+                if (known != null) return true;                          // idempotent retry
+                if (pts == null || pts.length() < 1) return false;
+                int color = 0xFF000000 | (int) Long.parseLong(j.optString("c", "#111111").replace("#", ""), 16);
+                float w = (float) j.optDouble("w", 3.0);
+                int pg = j.optInt("pg", 0);
+                Stroke st = new Stroke();
+                st.color = color; st.width = w; st.page = pg; st.origin = "w";
+                synchronized (history) {
+                    st.id = ++strokeId;
+                    addPtsLocked(st, pts, 0);
+                    history.add(st);
+                    trimHistoryLocked();
+                }
+                if (cidToId.size() > 1024) cidToId.clear();
+                cidToId.put(cid, st.id);
+                liveWeb.put(st.id, st);
+                float[] p0 = st.pts.get(0);
+                enqueue(String.format(Locale.US,
+                        "{\"t\":\"start\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"c\":\"#%06X\",\"w\":%.1f,\"pg\":%d,\"o\":\"w\",\"cid\":\"%s\"}",
+                        st.id, p0[0], p0[1], color & 0xFFFFFF, w, pg, cid.replace("\"", "")));
+                for (int i = 1; i < st.pts.size(); i++) emitPt(st.id, st.pts.get(i));
+                WebSink ws = webSink;
+                if (ws != null) {
+                    ws.start(st.id, p0[0], p0[1], color, w);
+                    for (int i = 1; i < st.pts.size(); i++) ws.point(st.id, st.pts.get(i)[0], st.pts.get(i)[1]);
+                }
+                Log.i(TAG, "EV_START id=" + st.id + " cid=" + cid + " pts=" + st.pts.size());
+                return true;
+            }
+            Long id = cidToId.get(cid);
+            if (id == null) return true;                                 // unknown cid: ignore
+            Stroke st = liveWeb.get(id);
+            if ("p".equals(t)) {
+                if (st == null || pts == null || pts.length() == 0) return true;
+                int off = j.optInt("off", -1);
+                int skip = 0;
+                if (off >= 0) skip = Math.max(0, st.pts.size() - off);   // apply only the unseen suffix
+                if (skip >= pts.length()) return true;
+                java.util.ArrayList<float[]> added = new java.util.ArrayList<>();
+                synchronized (history) {
+                    int before = st.pts.size();
+                    addPtsLocked(st, pts, skip);
+                    for (int i = before; i < st.pts.size(); i++) added.add(st.pts.get(i));
+                }
+                for (float[] p : added) emitPt(st.id, p);
+                WebSink ws = webSink;
+                if (ws != null) for (float[] p : added) ws.point(st.id, p[0], p[1]);
+                return true;
+            }
+            if ("e".equals(t)) {
+                liveWeb.remove(id);
+                enqueue(String.format(Locale.US, "{\"t\":\"end\",\"id\":%d}", id));
+                WebSink ws = webSink;
+                if (ws != null) ws.end(id);
+                Log.i(TAG, "EV_END id=" + id + " pts=" + (st != null ? st.pts.size() : -1));
+                return true;
+            }
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "EV fail " + t);
+            return false;
+        }
+    }
+
+    private void addPtsLocked(Stroke st, JSONArray pts, int from) {
+        for (int i = from; i < pts.length(); i++) {
+            JSONArray q = pts.optJSONArray(i);
+            if (q == null) continue;
+            st.pts.add(new float[]{(float) q.optDouble(0), (float) q.optDouble(1), 0.5f});
+            historyPoints++;
+        }
+    }
+
+    private void emitPt(long id, float[] p) {
+        enqueue(String.format(Locale.US, "{\"t\":\"pt\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"pr\":%.2f}", id, p[0], p[1], p[2]));
     }
 
     /** #25: erases strokes by id (any author); broadcasts a "del" frame. */

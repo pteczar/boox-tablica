@@ -26,6 +26,7 @@
   }
   #tools button { border: 1px solid #ccc; background: #fff; border-radius: 999px; width: 34px; height: 28px; cursor: pointer; font-size: 15px; }
   #tools button.on { background: #222; color: #fff; }
+  #tools #toolSel { width: auto; padding: 0 10px; font-size: 13px; }
   .sw { display: inline-block; width: 18px; height: 18px; border-radius: 50%; cursor: pointer; border: 2px solid transparent; box-sizing: border-box; }
   .sw.on { border-color: #444; }
   #noteEdit {
@@ -44,7 +45,8 @@
   <button id="toolPan" class="on" title="Pan / zoom">&#9995;</button>
   <button id="toolDraw" title="Draw">&#9998;</button>
   <button id="toolErase" title="Eraser (whole stroke)">&#9003;</button>
-  <button id="toolUndo" title="Undo my last stroke">&#8630;</button>
+  <button id="toolSel" title="Select / move / resize / delete">Select</button>
+  <button id="toolUndo" title="Undo">&#8630;</button>
   <button id="toolLaser" title="Laser pointer">&#128309;</button>
   <button id="toolNote" title="Sticky note">&#128221;</button>
   <button id="toolHl" title="Highlighter">&#128396;</button>
@@ -62,11 +64,14 @@
 <script>
 (() => {
   const W = {{W}}, H = {{H}};
-  const VER = 'v13-20261220-persist';       // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
+  const VER = 'v14-20261220-selectmove';    // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
   const MAX_BATCH = 128, MAX_PTS = 2000, MIN_PX = 1.5;   // pts per upload batch, local stroke point cap, decimation threshold (css px)
   const NOTE_W = 220, NOTE_H = 140;                      // default sticky-note size (world units)
   const NOTE_FONT = '14px system-ui', NOTE_PAD = 8, NOTE_LINE = 18;   // note text metrics (world units)
   const HL_W = 14, HL_A = 0.35;                          // highlighter band width (world units) + opacity
+  const FILL = 0.15, MARGIN = 6, MIN_SHAPE = 20;         // shape fill alpha default, arrow bbox margin, min shape/line size (world)
+  const NOTE_MIN_W = 80, NOTE_MIN_H = 40, NOTE_MAX_W = 1200, NOTE_MAX_H = 2000;   // note resize clamps (doc §3.3/§8.5)
+  const SEL_MAX = 200;                                   // max ids in a viewer selection
   // per-browser identity (persisted; sent with the 's' batch so the server can attribute strokes to this browser)
   const uid = (() => {
     let u = null; try { u = localStorage.getItem('wb_uid'); } catch (_) {}
@@ -87,10 +92,16 @@
   const cam = { s: 1, tx: 0, ty: 0 };          // css px = world * s + t
   const strokes = [];                          // {id, c, w, pts: [[wx, wy], ...], hl, a, live}
   const notes = [];                            // {id, cid, uid, pg, x, y, w, h, c, text, seq} in seq order
+  const objects = [];                          // #v14 shapes/arrows (seq order): {id,k,uid,pg,seq,c,w(geom|arrow w),bw(border),h,f,rev?,x1,y1,x2,y2,attach?}
+  const sel = new Set();                       // #v14 selected ids
+  const undoStack = [];                        // #v14 stroke ids (numbers) + object ops, cap 50
+  const pendingMoves = new Map();              // cid -> {cid, ids, dx, dy, objs, timer}
+  const pendingSets = new Map();               // id -> {id, pv, entry, timer}
   const seen = new Set();
+  const appliedObjSeqs = new Set();            // #v14 obj frame seq dedupe
   let current = null, strokeCount = 0;
   let lastView = null;
-  window.__board = { opens: 0, resets: 0, starts: 0, views: 0, cam };
+  window.__board = { opens: 0, resets: 0, starts: 0, views: 0, cam, sel, strokes, notes, objects, undoStack };
 
   function resize() {
     dpr = window.devicePixelRatio || 1;
@@ -192,19 +203,22 @@
     const avg = (ctx.measureText('abcdefghijklmnopqrstuvwxyz').width / 26) || 7;
     return Math.max(8, Math.floor((w - 2 * NOTE_PAD) / avg));
   }
-  function drawNote(n) {
-    roundRect(n.x, n.y, n.w, n.h, 6);
+  function drawNote(n, pv, dx, dy) {
+    dx = dx || 0; dy = dy || 0;
+    const x = (pv ? pv.x : n.x) + dx, y = (pv ? pv.y : n.y) + dy;
+    const w = pv ? pv.w : n.w, h = pv ? pv.h : n.h;
+    roundRect(x, y, w, h, 6);
     ctx.globalAlpha = 0.25; ctx.fillStyle = n.c; ctx.fill(); ctx.globalAlpha = 1;
     ctx.strokeStyle = n.c; ctx.lineWidth = 2; ctx.stroke();
-    const lines = noteLines(n.text, noteMaxChars(n.w));
-    const maxLines = Math.max(1, Math.floor((n.h - 2 * NOTE_PAD) / NOTE_LINE));
+    const lines = noteLines(n.text, noteMaxChars(w));
+    const maxLines = Math.max(1, Math.floor((h - 2 * NOTE_PAD) / NOTE_LINE));
     ctx.save();
-    ctx.beginPath(); ctx.rect(n.x, n.y, n.w, n.h); ctx.clip();       // text never spills out of the box
+    ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();               // text never spills out of the box
     ctx.fillStyle = '#111'; ctx.font = NOTE_FONT; ctx.textBaseline = 'top';
     for (let i = 0; i < Math.min(lines.length, maxLines); i++) {
       let ln = lines[i];
       if (i === maxLines - 1 && lines.length > maxLines) ln = ln.slice(0, -1) + '\u2026';
-      ctx.fillText(ln, n.x + NOTE_PAD, n.y + NOTE_PAD + i * NOTE_LINE);
+      ctx.fillText(ln, x + NOTE_PAD, y + NOTE_PAD + i * NOTE_LINE);
     }
     ctx.restore();
   }
@@ -216,6 +230,798 @@
     return null;
   }
 
+  // ==== #v14 object layer: select / move / resize / delete (docs/design-select-move.md) ====
+  let selDrag = null, marquee = null, spaceHeld = false, moveUniq = 0, flashTimer = 0;
+
+  function r1(v) { return Math.round(v * 10) / 10; }
+  function objOf(id) {                          // find an object in any of the three stores
+    if (id == null) return null;
+    for (const st of strokes) if (st.id === id) return st;
+    for (const n of notes) if (n.id === id) return n;
+    for (const o of objects) if (o.id === id) return o;
+    return null;
+  }
+  function kindOf(o) {
+    if (!o) return null;
+    if (o.pts) return 'stroke';
+    return o.k || 'note';
+  }
+  function bboxOf(o) {                          // stored-geometry bbox (world units)
+    if (!o) return null;
+    if (o.pts) {
+      const p = o.pts;
+      if (!p || !p.length) return null;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const q of p) {
+        if (q[0] < x0) x0 = q[0]; if (q[0] > x1) x1 = q[0];
+        if (q[1] < y0) y0 = q[1]; if (q[1] > y1) y1 = q[1];
+      }
+      return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    }
+    if (o.k === 'arrow') return { x: Math.min(o.x1, o.x2), y: Math.min(o.y1, o.y2),
+                                  w: Math.abs(o.x2 - o.x1), h: Math.abs(o.y2 - o.y1) };
+    return { x: o.x, y: o.y, w: o.w, h: o.h };
+  }
+  function effBBox(o) {                         // preview-aware bbox of a note/shape
+    const dx = o._dx || 0, dy = o._dy || 0;
+    if (o._pv) return { x: o._pv.x + dx, y: o._pv.y + dy, w: o._pv.w, h: o._pv.h };
+    return { x: o.x + dx, y: o.y + dy, w: o.w, h: o.h };
+  }
+  function bboxOfIdArrow(id) {                  // attach target bbox (notes/shapes only)
+    const o = objOf(id);
+    return (o && !o.pts && o.k !== 'arrow') ? effBBox(o) : null;
+  }
+  function edgePoint(b, tx, ty) {               // b = {x,y,w,h}; border point along centre -> (tx,ty)
+    const cx = b.x + b.w / 2, cy = b.y + b.h / 2, dx = tx - cx, dy = ty - cy;
+    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return [cx, cy];
+    const hw = b.w / 2 + MARGIN, hh = b.h / 2 + MARGIN;
+    const k = Math.min(hw / Math.max(1e-6, Math.abs(dx)), hh / Math.max(1e-6, Math.abs(dy)));
+    return [cx + dx * k, cy + dy * k];
+  }
+  function arrowEnds(a, bboxOfId) {             // §4.4 pure function (identical on tablet)
+    const A = a.attach && a.attach.a != null ? bboxOfId(a.attach.a) : null;
+    const B = a.attach && a.attach.b != null ? bboxOfId(a.attach.b) : null;
+    let x1 = a.x1, y1 = a.y1, x2 = a.x2, y2 = a.y2;
+    const cA = A ? [A.x + A.w / 2, A.y + A.h / 2] : [x1, y1];
+    const cB = B ? [B.x + B.w / 2, B.y + B.h / 2] : [x2, y2];
+    if (A) { const p = edgePoint(A, B ? cB[0] : x2, B ? cB[1] : y2); x1 = p[0]; y1 = p[1]; }
+    if (B) { const p = edgePoint(B, A ? cA[0] : x1, A ? cA[1] : y1); x2 = p[0]; y2 = p[1]; }
+    return [x1, y1, x2, y2];
+  }
+  function previewActiveFor(a) {                // any live drag/resize touching the arrow or its targets?
+    if (a._pv || a._dx || a._dy) return true;
+    if (a.attach) {
+      for (const key of ['a', 'b']) {
+        const id = a.attach[key];
+        if (id == null) continue;
+        const o = objOf(id);
+        if (o && (o._dx || o._dy || o._pv)) return true;
+      }
+    }
+    return false;
+  }
+  function effEnds(a) {                         // draw-time arrow endpoints (preview recompute; stored wins otherwise)
+    if (!previewActiveFor(a)) return [a.x1, a.y1, a.x2, a.y2];
+    const dx = a._dx || 0, dy = a._dy || 0;
+    const pv = a._pv;
+    const tmp = (pv && pv.x1 != null)
+      ? { x1: pv.x1 + dx, y1: pv.y1 + dy, x2: pv.x2 + dx, y2: pv.y2 + dy,
+          attach: pv.attach !== undefined ? pv.attach : a.attach }
+      : { x1: a.x1 + dx, y1: a.y1 + dy, x2: a.x2 + dx, y2: a.y2 + dy, attach: a.attach };
+    return arrowEnds(tmp, bboxOfIdArrow);
+  }
+  function effBBoxAny(o) {                      // preview-aware bbox of any selectable object
+    if (!o) return null;
+    if (o.pts) {
+      const b = bboxOf(o);
+      return b ? { x: b.x + (o._dx || 0), y: b.y + (o._dy || 0), w: b.w, h: b.h } : null;
+    }
+    if (o.k === 'arrow') {
+      const e = effEnds(o);
+      return { x: Math.min(e[0], e[2]), y: Math.min(e[1], e[3]), w: Math.abs(e[2] - e[0]), h: Math.abs(e[3] - e[1]) };
+    }
+    return effBBox(o);
+  }
+  function handlePoints(o) {                    // handles for a single selected object (world coords)
+    if (!o) return [];
+    if (o.pts) return [];                       // strokes are move/delete only
+    if (o.k === 'arrow') {
+      const e = effEnds(o);
+      return [{ h: 'e1', x: e[0], y: e[1] }, { h: 'e2', x: e[2], y: e[3] }];
+    }
+    const b = effBBox(o);
+    if (!b) return [];
+    if (o.k === 'line') {
+      const rev = (o._pv && o._pv.rev != null) ? (o._pv.rev ? 1 : 0) : (o.rev ? 1 : 0);
+      const p1 = rev ? [b.x + b.w, b.y] : [b.x, b.y];
+      const p2 = rev ? [b.x, b.y + b.h] : [b.x + b.w, b.y + b.h];
+      return [{ h: 'e1', x: p1[0], y: p1[1] }, { h: 'e2', x: p2[0], y: p2[1] }];
+    }
+    const x = b.x, y = b.y, w = b.w, h = b.h;
+    return [
+      { h: 'nw', x: x, y: y }, { h: 'n', x: x + w / 2, y: y }, { h: 'ne', x: x + w, y: y },
+      { h: 'e', x: x + w, y: y + h / 2 }, { h: 'se', x: x + w, y: y + h }, { h: 's', x: x + w / 2, y: y + h },
+      { h: 'sw', x: x, y: y + h }, { h: 'w', x: x, y: y + h / 2 }
+    ];
+  }
+  function hitHandle(wx, wy) {
+    if (sel.size !== 1) return null;
+    const o = objOf([...sel][0]);
+    if (!o) return null;
+    const pts = handlePoints(o);
+    if (!pts.length) return null;
+    // Small objects on screen: the 8 handles would swallow the whole body, so a press in the
+    // middle resized instead of moving (caught on a 35x22 px note). No handles -> drag moves it.
+    if (kindOf(o) !== 'arrow' && kindOf(o) !== 'line') {
+      const bb = effBBox(o);
+      if (bb && Math.min(bb.w, bb.h) * cam.s < 48) return null;
+    }
+    const r = 12 / cam.s;                       // HTOL
+    let best = null, bd = r;
+    for (const p of pts) {
+      const d = Math.hypot(wx - p.x, wy - p.y);
+      if (d <= bd) { bd = d; best = p; }
+    }
+    return best ? { h: best.h, o } : null;
+  }
+  function pick(wx, wy) {                       // §2.3 hit test: shapes -> notes -> arrows -> ink
+    const tol = 10 / cam.s;                     // TOL
+    for (let i = objects.length - 1; i >= 0; i--) {
+      const o = objects[i];
+      if (o.k !== 'rect' && o.k !== 'ellipse' && o.k !== 'line') continue;
+      if (wx >= o.x && wx <= o.x + o.w && wy >= o.y && wy <= o.y + o.h) return o;
+    }
+    for (let i = notes.length - 1; i >= 0; i--) {
+      const n = notes[i];
+      if (n.id == null) continue;
+      if (wx >= n.x && wx <= n.x + n.w && wy >= n.y && wy <= n.y + n.h) return n;
+    }
+    for (let i = objects.length - 1; i >= 0; i--) {
+      const o = objects[i];
+      if (o.k !== 'arrow') continue;
+      if (segDist(wx, wy, o.x1, o.y1, o.x2, o.y2) <= Math.max((o.w || 3) / 2, tol)) return o;
+    }
+    for (let i = strokes.length - 1; i >= 0; i--) {
+      const st = strokes[i];
+      if (st.id == null) continue;
+      if (hitStroke(st, wx, wy, Math.max((st.w || 3) / 2, tol))) return st;
+    }
+    return null;
+  }
+  function gridDist(px, py, b) {
+    const dx = Math.max(b.x - px, 0, px - (b.x + b.w));
+    const dy = Math.max(b.y - py, 0, py - (b.y + b.h));
+    return Math.hypot(dx, dy);
+  }
+  function SNAP() { return 24 / Math.min(1, cam.s); }
+  function nearBBox(px, py, tol) {              // top-most note/shape within tol of a point
+    let best = null, bd = tol;
+    for (let i = objects.length - 1; i >= 0; i--) {
+      const o = objects[i];
+      if (o.k !== 'rect' && o.k !== 'ellipse' && o.k !== 'line') continue;
+      const d = gridDist(px, py, o);
+      if (d < bd) { bd = d; best = o; }
+    }
+    for (let i = notes.length - 1; i >= 0; i--) {
+      const n = notes[i];
+      if (n.id == null) continue;
+      const d = gridDist(px, py, n);
+      if (d < bd) { bd = d; best = n; }
+    }
+    return best;
+  }
+  function sortObjects() { objects.sort((a, b) => (a.seq || 0) - (b.seq || 0)); }
+  function rawWs(raw) {                         // all "w":<num> occurrences in an obj frame, in order
+    const out = [];
+    if (!raw) return out;
+    const re = /"w"\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+    let mm;
+    while ((mm = re.exec(String(raw)))) out.push(+mm[1]);
+    return out;
+  }
+  function upsertObj(m, raw, kGiven) {          // obj add/set frame -> objects[] (upsert by id)
+    const id = +m.id;
+    let o = objects.find(x => x.id === id);
+    const isNew = !o;
+    if (!o) o = { id, k: kGiven, uid: m.uid, pg: m.pg || 0, seq: m.seq || 0, c: m.c || '#111111' };
+    else {
+      if (kGiven) o.k = kGiven;
+      if (m.uid != null) o.uid = m.uid;
+      if (m.seq != null) o.seq = +m.seq;
+      if (m.c) o.c = m.c;
+    }
+    const k = o.k;
+    if (k === 'arrow') {
+      if (m.x1 != null) o.x1 = +m.x1;
+      if (m.y1 != null) o.y1 = +m.y1;
+      if (m.x2 != null) o.x2 = +m.x2;
+      if (m.y2 != null) o.y2 = +m.y2;
+      if (m.w != null) o.w = +m.w; else if (o.w == null) o.w = 3;
+      if (m.attach !== undefined) {
+        o.attach = { a: m.attach && m.attach.a != null ? +m.attach.a : null,
+                     b: m.attach && m.attach.b != null ? +m.attach.b : null };
+      } else if (!o.attach) o.attach = { a: null, b: null };
+    } else {
+      // rect/ellipse/line: doc frames repeat "w" (geometry width, then border width); parse defensively
+      const ws = rawWs(raw);
+      let bw = null;
+      for (const key of ['bw', 'sw', 'lw', 'strokeW', 'borderW', 'tw']) {
+        if (m[key] != null && Number.isFinite(+m[key])) { bw = +m[key]; break; }
+      }
+      let gw;
+      if (ws.length >= 2) { gw = ws[0]; if (bw == null) bw = ws[1]; }
+      else if (ws.length === 1) gw = ws[0];
+      if (gw != null) o.w = +gw;
+      else if (m.w != null && o.w == null) o.w = +m.w;
+      if (o.w == null) o.w = 0;
+      if (m.h != null) o.h = +m.h; else if (o.h == null) o.h = 0;
+      if (m.x != null) o.x = +m.x; else if (o.x == null) o.x = 0;
+      if (m.y != null) o.y = +m.y; else if (o.y == null) o.y = 0;
+      if (k === 'line') {
+        if (m.rev != null) o.rev = +m.rev ? 1 : 0; else if (o.rev == null) o.rev = 0;
+      }
+      if (bw != null) o.bw = bw; else if (o.bw == null) o.bw = (k === 'line' ? 3 : 2);
+      if (k !== 'line') {
+        if (m.f != null) o.f = Math.max(0, Math.min(0.4, +m.f)); else if (o.f == null) o.f = FILL;
+      }
+    }
+    if (isNew) objects.push(o);
+    sortObjects();
+    return o;
+  }
+  function settlePendingSet(id) {
+    const ps = pendingSets.get(id);
+    if (ps) { clearTimeout(ps.timer); pendingSets.delete(id); }
+    const o = objOf(id);
+    if (o && o._pv) delete o._pv;
+  }
+  function settlePendingMove(cid) {
+    const p = pendingMoves.get(cid);
+    if (!p) return null;
+    clearTimeout(p.timer);
+    pendingMoves.delete(cid);
+    return p;
+  }
+  function recomputeAttached(targetId) {        // §3.3/§4.4: arrows attached to a changed bbox follow locally
+    for (const a of objects) {
+      if (a.k !== 'arrow') continue;
+      if (!a.attach || (a.attach.a == null && a.attach.b == null)) continue;
+      if (a._dx || a._dy || a._pv) continue;
+      if (a.attach.a !== targetId && a.attach.b !== targetId) continue;
+      const e = arrowEnds(a, bboxOfIdArrow);
+      a.x1 = r1(e[0]); a.y1 = r1(e[1]); a.x2 = r1(e[2]); a.y2 = r1(e[3]);
+    }
+  }
+  function applyObjMove(ids, dx, dy, upd) {     // §3.2 apply an `obj move` frame (exactly once per seq)
+    const idSet = new Set(ids);
+    for (const id of ids) {
+      const o = objOf(id);
+      if (!o) continue;
+      if (o.pts) { for (const q of o.pts) { q[0] += dx; q[1] += dy; } }
+      else if (o.k === 'arrow') { o.x1 += dx; o.y1 += dy; o.x2 += dx; o.y2 += dy; }
+      else { o.x += dx; o.y += dy; }
+      if (o._dx != null) delete o._dx;
+      if (o._dy != null) delete o._dy;
+    }
+    if (Array.isArray(upd)) {                   // server value wins over the local arrow recompute
+      for (const u of upd) {
+        const a = objOf(+u.id);
+        if (!a || a.k !== 'arrow') continue;
+        if (u.x1 != null) a.x1 = +u.x1;
+        if (u.y1 != null) a.y1 = +u.y1;
+        if (u.x2 != null) a.x2 = +u.x2;
+        if (u.y2 != null) a.y2 = +u.y2;
+        if (a._dx != null) delete a._dx;
+        if (a._dy != null) delete a._dy;
+      }
+    }
+    if (noteEdit && noteEdit.note && idSet.has(noteEdit.note.id)) layoutNoteEditor(noteEdit.note);
+  }
+  function handleObj(m, raw) {                  // SSE `obj` frame: add/set/move (seq-deduped)
+    if (m.seq != null) {
+      const seq = +m.seq;
+      if (appliedObjSeqs.has(seq)) return;
+      appliedObjSeqs.add(seq);
+    }
+    if (m.op === 'move') {
+      const ids = (m.ids || []).map(Number);
+      const dx = +m.dx || 0, dy = +m.dy || 0;
+      let p = null;
+      if (m.cid && pendingMoves.has(m.cid)) p = pendingMoves.get(m.cid);
+      if (!p && m.uid === uid) {                // older frames without cid: match ids + delta
+        for (const pp of pendingMoves.values()) {
+          if (pp.ids.length === ids.length && pp.ids.every(id => ids.includes(id))
+              && Math.abs(pp.dx - dx) < 0.06 && Math.abs(pp.dy - dy) < 0.06) { p = pp; break; }
+        }
+      }
+      if (p) settlePendingMove(p.cid);
+      if (m.cid) {
+        for (const u of undoStack) {
+          if (u && typeof u === 'object' && u.t === 'move' && u.cid === m.cid) { u.dx = dx; u.dy = dy; }
+        }
+      }
+      applyObjMove(ids, dx, dy, m.upd);
+      if (p) for (const o of p.objs) if (!ids.includes(o.id) && o._dx != null) { delete o._dx; delete o._dy; }
+      render();
+      return;
+    }
+    if (m.op === 'add' || m.op === 'set') {
+      if (m.id == null) return;
+      const id = +m.id;
+      const ex = objects.find(o => o.id === id);
+      const k = m.k || (ex ? ex.k : null);
+      if (k !== 'rect' && k !== 'ellipse' && k !== 'line' && k !== 'arrow') return;   // notes use `note` frames
+      upsertObj(m, raw, k);
+      if (m.op === 'set') {
+        settlePendingSet(id);
+        if (k !== 'arrow') recomputeAttached(id);
+      }
+      render();
+    }
+    // 'z' / unknown ops: ignored silently (mid-rollout rule)
+  }
+  function geomSnapshot(o) {
+    if (o.k === 'arrow') {
+      return { x1: o.x1, y1: o.y1, x2: o.x2, y2: o.y2,
+               attach: o.attach ? { a: o.attach.a, b: o.attach.b } : { a: null, b: null } };
+    }
+    if (o.k === 'line') return { x: o.x, y: o.y, w: o.w, h: o.h, rev: o.rev ? 1 : 0 };
+    return { x: o.x, y: o.y, w: o.w, h: o.h };
+  }
+  function setBodyFromGeom(id, k, g) {
+    const b = { op: 'set', id };
+    if (k === 'arrow') {
+      b.x1 = g.x1; b.y1 = g.y1; b.x2 = g.x2; b.y2 = g.y2;
+      if (g.attach !== undefined) b.attach = g.attach;
+    } else {
+      b.x = g.x; b.y = g.y; b.w = g.w; b.h = g.h;
+      if (k === 'line') b.rev = g.rev ? 1 : 0;
+    }
+    return b;
+  }
+  function cloneGeom(g) { return g ? JSON.parse(JSON.stringify(g)) : g; }
+  function sameGeom(k, prev, cur) {
+    if (!prev || !cur) return false;
+    const keys = k === 'arrow' ? ['x1', 'y1', 'x2', 'y2'] : (k === 'line' ? ['x', 'y', 'w', 'h', 'rev'] : ['x', 'y', 'w', 'h']);
+    for (const key of keys) {
+      if (Math.abs((+prev[key] || 0) - (+cur[key] || 0)) > 0.05) return false;
+    }
+    return true;
+  }
+  function resizeBBox(orig, hnd, wx, wy, minW, minH, maxW, maxH) {   // anchor opposite corner/edge, clamp size
+    const aL = orig.x, aR = orig.x + orig.w, aT = orig.y, aB = orig.y + orig.h;
+    let left = aL, right = aR, top = aT, bottom = aB;
+    if (hnd.includes('w')) left = Math.min(wx, aR - minW);
+    else if (hnd.includes('e')) right = Math.max(wx, aL + minW);
+    if (hnd.includes('n')) top = Math.min(wy, aB - minH);
+    else if (hnd.includes('s')) bottom = Math.max(wy, aT + minH);
+    const w = Math.max(minW, Math.min(maxW, right - left));
+    const hh = Math.max(minH, Math.min(maxH, bottom - top));
+    const x = hnd.includes('w') ? aR - w : aL;
+    const y = hnd.includes('n') ? aB - hh : aT;
+    return { x, y, w, h: hh };
+  }
+  function lineEndsFromGeom(g) {
+    const rev = g.rev ? 1 : 0;
+    const p1 = rev ? [g.x + g.w, g.y] : [g.x, g.y];
+    const p2 = rev ? [g.x, g.y + g.h] : [g.x + g.w, g.y + g.h];
+    return [p1, p2];
+  }
+  function normalizeLine(p1, p2) {
+    const x = Math.min(p1[0], p2[0]), y = Math.min(p1[1], p2[1]);
+    const w = Math.abs(p2[0] - p1[0]), h = Math.abs(p2[1] - p1[1]);
+    const rev = ((p2[0] - p1[0]) * (p2[1] - p1[1]) < 0) ? 1 : 0;
+    return { x, y, w, h, rev };
+  }
+  function dragEndPoint(fixed, wx, wy, minLen) {   // endpoint drag with min length + board clamp
+    let dx = wx - fixed[0], dy = wy - fixed[1];
+    let L = Math.hypot(dx, dy);
+    if (L < 1e-6) { dx = minLen; dy = 0; L = minLen; }
+    if (L < minLen) { const s = minLen / L; dx *= s; dy *= s; }
+    let ex = fixed[0] + dx, ey = fixed[1] + dy;
+    ex = Math.max(-500, Math.min(8000, ex));
+    ey = Math.max(-500, Math.min(8000, ey));
+    return [ex, ey];
+  }
+  function postObj(body) {
+    return fetch('/api/obj', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({ uid }, body)) })
+      .then(r => r.ok ? r.json() : { ok: false, err: r.status }).catch(() => null);
+  }
+  function pushUndo(entry) {
+    undoStack.push(entry);
+    while (undoStack.length > 50) undoStack.shift();
+  }
+  function removeUndoEntry(entry) {
+    const i = undoStack.indexOf(entry);
+    if (i >= 0) undoStack.splice(i, 1);
+  }
+  function flashState(txt) {
+    stateEl.textContent = txt;
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
+      if (stateEl.textContent === txt) stateEl.textContent = dot.classList.contains('on') ? 'live' : 'reconnecting…';
+    }, 1600);
+  }
+  function cancelSelGesture(restoreSel) {       // Escape / tool switch / wheel / second finger
+    if (selDrag) {
+      for (const o of selDrag.objs || []) { delete o._dx; delete o._dy; delete o._pv; }
+      if (restoreSel && selDrag.preSel) { sel.clear(); for (const id of selDrag.preSel) sel.add(id); }
+      selDrag = null;
+    }
+    if (marquee) {
+      if (restoreSel && marquee.preSel) { sel.clear(); for (const id of marquee.preSel) sel.add(id); }
+      marquee = null;
+      fxDirty();
+    }
+    render();
+  }
+  function beginMarquee(e) {
+    const w = toWorld(e);
+    marquee = { pid: e.pointerId, css0: { x: e.clientX, y: e.clientY }, lastCss: { x: e.clientX, y: e.clientY },
+                w0: w, x0: w[0], y0: w[1], x1: w[0], y1: w[1], moved: false,
+                shift: !!e.shiftKey, preSel: [...sel], baseSel: e.shiftKey ? [...sel] : [] };
+    if (!e.shiftKey) { sel.clear(); render(); }
+    fxDirty();
+  }
+  function startSelDown(e) {
+    const w = toWorld(e);
+    const preSel = [...sel];
+    try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+    if (sel.size === 1) {                       // 1. handles of the current single selection
+      const hh = hitHandle(w[0], w[1]);
+      if (hh) {
+        selDrag = { mode: 'resize', pid: e.pointerId, css0: { x: e.clientX, y: e.clientY },
+                    lastCss: { x: e.clientX, y: e.clientY }, w0: w, moved: false, preSel,
+                    h: hh.h, id: hh.o.id, o: hh.o, objs: [hh.o], orig: geomSnapshot(hh.o) };
+        return;
+      }
+    }
+    const hit = pick(w[0], w[1]);
+    if (hit) {
+      const id = hit.id;
+      const wasSel = sel.has(id);
+      if (e.shiftKey) {
+        if (!wasSel) sel.add(id);
+      } else if (!wasSel) {
+        sel.clear(); sel.add(id);
+      }
+      const ids = [...sel].filter(x => objOf(x));
+      selDrag = { mode: 'move', pid: e.pointerId, css0: { x: e.clientX, y: e.clientY },
+                  lastCss: { x: e.clientX, y: e.clientY }, w0: w, moved: false, preSel,
+                  ids, objs: ids.map(objOf).filter(Boolean), clickedId: id, wasSel, shift: !!e.shiftKey };
+      render();
+      return;
+    }
+    beginMarquee(e);
+  }
+  function selDragMove(e) {
+    const d = selDrag;
+    d.lastCss = { x: e.clientX, y: e.clientY };
+    const travel = Math.hypot(e.clientX - d.css0.x, e.clientY - d.css0.y);
+    if (!d.moved && travel < 3) return;
+    d.moved = true;
+    const w = toWorld(e);
+    if (d.mode === 'move') {
+      const dx = w[0] - d.w0[0], dy = w[1] - d.w0[1];
+      for (const o of d.objs) { o._dx = dx; o._dy = dy; }
+      render();
+      return;
+    }
+    if (d.mode === 'resize') {
+      const o = d.o;
+      if (!o) return;
+      const k = kindOf(o);
+      if (k === 'note' || k === 'rect' || k === 'ellipse') {
+        const isNote = k === 'note';
+        o._pv = resizeBBox(d.orig, d.h, w[0], w[1],
+          isNote ? NOTE_MIN_W : MIN_SHAPE, isNote ? NOTE_MIN_H : MIN_SHAPE,
+          isNote ? NOTE_MAX_W : 4000, isNote ? NOTE_MAX_H : 4000);
+      } else if (k === 'line') {
+        const ends = lineEndsFromGeom(d.orig);
+        const fixed = d.h === 'e1' ? ends[1] : ends[0];
+        const mv = dragEndPoint(fixed, w[0], w[1], MIN_SHAPE);
+        o._pv = normalizeLine(fixed, mv);
+      } else if (k === 'arrow') {
+        const fixed = d.h === 'e1' ? [d.orig.x2, d.orig.y2] : [d.orig.x1, d.orig.y1];
+        const mv = dragEndPoint(fixed, w[0], w[1], MIN_SHAPE);
+        const moved = d.h === 'e1' ? 'a' : 'b';
+        const attach = d.orig.attach ? { a: d.orig.attach.a, b: d.orig.attach.b } : { a: null, b: null };
+        const near = nearBBox(mv[0], mv[1], SNAP());
+        attach[moved] = near ? near.id : null;
+        o._pv = (d.h === 'e1')
+          ? { x1: mv[0], y1: mv[1], x2: d.orig.x2, y2: d.orig.y2, attach }
+          : { x1: d.orig.x1, y1: d.orig.y1, x2: mv[0], y2: mv[1], attach };
+      }
+      render();
+    }
+  }
+  function marqueeMove(e) {
+    const w = toWorld(e);
+    marquee.lastCss = { x: e.clientX, y: e.clientY };
+    marquee.x1 = w[0]; marquee.y1 = w[1];
+    if (!marquee.moved && Math.hypot(e.clientX - marquee.css0.x, e.clientY - marquee.css0.y) >= 3) marquee.moved = true;
+    fxDirty();
+  }
+  function marqueeHits(x0, y0, x1, y1) {        // §2.4: bbox intersect; arrow endpoint in; stroke point in
+    const out = [];
+    const inR = (px, py) => px >= x0 && px <= x1 && py >= y0 && py <= y1;
+    const inter = (bx, by, bw, bh) => bx <= x1 && bx + bw >= x0 && by <= y1 && by + bh >= y0;
+    for (const n of notes) if (n.id != null && inter(n.x, n.y, n.w, n.h)) out.push(n.id);
+    for (const o of objects) {
+      if (o.k === 'arrow') {
+        if (inR(o.x1, o.y1) || inR(o.x2, o.y2)) out.push(o.id);
+      } else {
+        const b = bboxOf(o);
+        if (b && inter(b.x, b.y, b.w, b.h)) out.push(o.id);
+      }
+    }
+    for (const st of strokes) {
+      if (st.id == null) continue;
+      if (st.pts && st.pts.some(p => inR(p[0], p[1]))) out.push(st.id);
+    }
+    return out;
+  }
+  function endMarquee(e) {
+    const m = marquee;
+    if (!m) return;
+    marquee = null;
+    const w = toWorld(e);
+    m.x1 = w[0]; m.y1 = w[1];
+    const travel = Math.hypot(e.clientX - m.css0.x, e.clientY - m.css0.y);
+    const moved = m.moved || travel >= 3;
+    fxDirty();
+    if (!moved) {                               // click on empty
+      if (!m.shift) sel.clear();
+      render();
+      return;
+    }
+    const x0 = Math.min(m.x0, m.x1), x1 = Math.max(m.x0, m.x1);
+    const y0 = Math.min(m.y0, m.y1), y1 = Math.max(m.y0, m.y1);
+    const hits = marqueeHits(x0, y0, x1, y1);
+    sel.clear();
+    for (const id of m.baseSel) sel.add(id);
+    for (const id of hits) {
+      if (sel.size >= SEL_MAX) break;
+      sel.add(id);
+    }
+    render();
+  }
+  function commitMove(ids, dx, dy, objs) {
+    if (!ids.length) return;
+    const cid = 'm_' + uid + ':' + (++moveUniq);
+    const entry = { t: 'move', ids: ids.slice(), dx, dy, cid };
+    pushUndo(entry);
+    const pending = { cid, ids: ids.slice(), dx, dy, objs, timer: 0 };
+    pendingMoves.set(cid, pending);
+    pending.timer = setTimeout(() => {
+      if (pendingMoves.get(cid) !== pending) return;
+      pendingMoves.delete(cid);
+      for (const o of pending.objs) { delete o._dx; delete o._dy; }
+      removeUndoEntry(entry);
+      render();
+      flashState('move failed');
+    }, 2000);
+    postObj({ op: 'move', ids: ids.slice(), dx, dy, cid }).then(res => {
+      if (pendingMoves.get(cid) !== pending) return;      // echo already applied
+      if (!res || res.ok === false || res.err) {
+        clearTimeout(pending.timer); pendingMoves.delete(cid);
+        for (const o of pending.objs) { delete o._dx; delete o._dy; }
+        removeUndoEntry(entry);
+        render();
+        flashState('move failed');
+      } else if (res.n === 0) {                           // nothing moved server-side: no echo will come
+        clearTimeout(pending.timer); pendingMoves.delete(cid);
+        for (const o of pending.objs) { delete o._dx; delete o._dy; }
+        removeUndoEntry(entry);
+        render();
+      }
+    });
+  }
+  function commitResize(d) {
+    const o = d.o;
+    if (!o) { render(); return; }
+    const pv = o._pv;
+    if (!pv) { render(); return; }
+    const k = kindOf(o);
+    const id = d.id;
+    const prev = d.orig;
+    let g, body;
+    if (k === 'arrow') {
+      g = { x1: r1(pv.x1), y1: r1(pv.y1), x2: r1(pv.x2), y2: r1(pv.y2),
+            attach: pv.attach ? { a: pv.attach.a, b: pv.attach.b }
+                              : (prev.attach ? cloneGeom(prev.attach) : { a: null, b: null }) };
+      body = { op: 'set', id, x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2, attach: g.attach };
+    } else {
+      g = { x: r1(pv.x), y: r1(pv.y), w: r1(pv.w), h: r1(pv.h) };
+      if (k === 'line') g.rev = pv.rev ? 1 : 0;
+      body = Object.assign({ op: 'set', id }, g);
+    }
+    if (sameGeom(k, prev, g)) { delete o._pv; render(); return; }
+    o._pv = g;                                  // preview exactly what we asked for until the echo
+    const entry = { t: 'set', id, k, prev: cloneGeom(prev) };
+    pushUndo(entry);
+    const ps = { id, pv: o._pv, entry, timer: 0 };
+    pendingSets.set(id, ps);
+    ps.timer = setTimeout(() => {
+      if (pendingSets.get(id) !== ps) return;
+      pendingSets.delete(id);
+      if (o._pv === ps.pv) delete o._pv;
+      removeUndoEntry(entry);
+      render();
+      flashState('resize failed');
+    }, 2000);
+    postObj(body).then(res => {
+      if (pendingSets.get(id) !== ps) return;   // echo already applied
+      if (!res || res.ok === false || res.err) {
+        clearTimeout(ps.timer); pendingSets.delete(id);
+        if (o._pv === ps.pv) delete o._pv;
+        removeUndoEntry(entry);
+        render();
+        flashState('resize failed');
+      }
+    });
+  }
+  function endSelDrag(e) {                      // pointerup for an in-flight move/resize drag
+    const d = selDrag;
+    if (!d) return;
+    const css = { x: e.clientX, y: e.clientY };
+    const travel = Math.hypot(css.x - d.css0.x, css.y - d.css0.y);
+    if (d.mode === 'move') {
+      if (!d.moved && travel < 3) {             // click: select only it (Shift toggles)
+        selDrag = null;
+        if (d.shift) {
+          if (d.wasSel) sel.delete(d.clickedId);
+        } else {
+          sel.clear(); sel.add(d.clickedId);
+        }
+        render();
+        return;
+      }
+      selDrag = null;
+      const dx = r1((css.x - d.css0.x) / cam.s);
+      const dy = r1((css.y - d.css0.y) / cam.s);
+      if (dx === 0 && dy === 0) {
+        for (const o of d.objs) { delete o._dx; delete o._dy; }
+        render();
+        return;
+      }
+      for (const o of d.objs) { o._dx = dx; o._dy = dy; }
+      render();
+      commitMove(d.ids, dx, dy, d.objs);
+      return;
+    }
+    if (d.mode === 'resize') {
+      if (!d.moved) {
+        if (travel >= 3) selDragMove(e);
+        else { selDrag = null; if (d.o) delete d.o._pv; render(); return; }
+      }
+      selDrag = null;
+      commitResize(d);
+    }
+  }
+  function deleteSelection() {
+    if (selDrag || marquee) cancelSelGesture(true);
+    const ids = [...sel].filter(id => objOf(id));
+    sel.clear();
+    if (!ids.length) { render(); return; }
+    sendDel(ids, uid);                          // model changes on the `del` echo
+    render();
+  }
+  function onDelIds(ids) {                      // `del` frame / local erase cleanup across all stores
+    for (let i = strokes.length - 1; i >= 0; i--) {
+      const st = strokes[i];
+      if (ids.has(st.id)) {
+        strokes.splice(i, 1); byId.delete(st.id); seen.delete(st.id);
+        if (st.cid) localByCid.delete(st.cid);
+      }
+    }
+    for (let i = notes.length - 1; i >= 0; i--) {
+      if (ids.has(notes[i].id)) {
+        if (noteEdit && noteEdit.note === notes[i]) closeNoteEditor();
+        notes.splice(i, 1);
+      }
+    }
+    for (let i = objects.length - 1; i >= 0; i--) {
+      if (ids.has(objects[i].id)) objects.splice(i, 1);
+    }
+    for (const id of ids) { sel.delete(id); settlePendingSet(id); }
+    if (selDrag) {
+      const hitDrag = (selDrag.mode === 'move' && selDrag.ids && selDrag.ids.some(id => ids.has(id)))
+        || (selDrag.id != null && ids.has(selDrag.id));
+      if (hitDrag) {
+        for (const o of selDrag.objs || []) { delete o._dx; delete o._dy; delete o._pv; }
+        selDrag = null;
+      }
+    }
+    for (const [cid, p] of [...pendingMoves]) {
+      p.ids = p.ids.filter(id => !ids.has(id));
+      p.objs = p.objs.filter(o => !ids.has(o.id));
+      if (!p.ids.length) { clearTimeout(p.timer); pendingMoves.delete(cid); }
+    }
+    strokeCount = strokes.length;
+    countEl.textContent = strokeCount + ' strokes';
+  }
+  function drawShape(o, pv, dx, dy) {           // rect / ellipse / line (doc §5.3)
+    if (o.k === 'arrow') return;
+    dx = dx || 0; dy = dy || 0;
+    const x = (pv ? pv.x : o.x) + dx, y = (pv ? pv.y : o.y) + dy;
+    const w = pv ? pv.w : o.w, h = pv ? pv.h : o.h;
+    const c = o.c || '#111111';
+    const lw = Math.max(o.bw != null ? o.bw : (o.k === 'line' ? 3 : 2), 0.9 / cam.s);
+    ctx.save();
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    if (o.k === 'line') {
+      const rev = (pv && pv.rev != null) ? (pv.rev ? 1 : 0) : (o.rev ? 1 : 0);
+      ctx.strokeStyle = c; ctx.lineWidth = lw;
+      ctx.beginPath();
+      if (rev) { ctx.moveTo(x + w, y); ctx.lineTo(x, y + h); }
+      else { ctx.moveTo(x, y); ctx.lineTo(x + w, y + h); }
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+    const f = o.f == null ? FILL : Math.max(0, Math.min(0.4, +o.f));
+    ctx.beginPath();
+    if (o.k === 'ellipse') ctx.ellipse(x + w / 2, y + h / 2, Math.max(0.01, w / 2), Math.max(0.01, h / 2), 0, 0, Math.PI * 2);
+    else ctx.rect(x, y, w, h);
+    ctx.fillStyle = tint(c, f); ctx.fill();
+    ctx.strokeStyle = c; ctx.lineWidth = lw; ctx.stroke();
+    ctx.restore();
+  }
+  function drawArrow(o) {                       // line + filled head at (x2,y2) (doc §4.6)
+    const e = effEnds(o);
+    const x1 = e[0], y1 = e[1], x2 = e[2], y2 = e[3];
+    const w = Math.max(o.w != null ? o.w : 3, 0.9 / cam.s);
+    const c = o.c || '#111111';
+    ctx.save();
+    ctx.strokeStyle = c; ctx.fillStyle = c; ctx.lineWidth = w; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    const dx = x2 - x1, dy = y2 - y1, L = Math.hypot(dx, dy);
+    if (L > 1e-3) {
+      const ux = dx / L, uy = dy / L;
+      const hl = Math.min(10 + 2 * w, 0.45 * L), hw = Math.min(5 + w, 0.45 * L);
+      const bx = x2 - ux * hl, by = y2 - uy * hl;
+      const px = -uy, py = ux;
+      ctx.beginPath();
+      ctx.moveTo(x2, y2);
+      ctx.lineTo(bx + px * hw, by + py * hw);
+      ctx.lineTo(bx - px * hw, by - py * hw);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  }
+  function drawSelection() {                    // overlay on #board, after all ink (doc §2.6)
+    if (!sel.size) return;
+    const inflate = 6 / cam.s, lw = 1.5 / cam.s, hs = 8 / cam.s;
+    ctx.save();
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+    ctx.strokeStyle = '#1B6EF3';
+    ctx.lineWidth = lw;
+    for (const id of sel) {
+      const o = objOf(id);
+      if (!o) continue;
+      const b = effBBoxAny(o);
+      if (!b) continue;
+      ctx.strokeRect(b.x - inflate, b.y - inflate, b.w + 2 * inflate, b.h + 2 * inflate);
+    }
+    if (sel.size === 1) {
+      const o = objOf([...sel][0]);
+      const pts = o ? handlePoints(o) : [];
+      if (pts.length) {
+        ctx.fillStyle = '#fff';
+        ctx.strokeStyle = '#1B6EF3';
+        ctx.lineWidth = lw;
+        for (const p of pts) {
+          ctx.beginPath();
+          ctx.rect(p.x - hs / 2, p.y - hs / 2, hs, hs);
+          ctx.fill(); ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+  }
+
   function render() {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
@@ -225,8 +1031,15 @@
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, W, H);                 // the original page area
-    for (const n of notes) drawNote(n);       // notes sit above the page, below all ink
-    for (const st of strokes) drawStroke(st);
+    for (const n of notes) drawNote(n, n._pv, n._dx || 0, n._dy || 0);   // notes -> shapes -> arrows -> ink (§1.5)
+    for (const o of objects) if (o.k === 'rect' || o.k === 'ellipse' || o.k === 'line') drawShape(o, o._pv, o._dx || 0, o._dy || 0);
+    for (const o of objects) if (o.k === 'arrow') drawArrow(o);
+    for (const st of strokes) {
+      if (st._dx || st._dy) {
+        ctx.save(); ctx.translate(st._dx || 0, st._dy || 0); drawStroke(st); ctx.restore();
+      } else drawStroke(st);
+    }
+    drawSelection();
     fxDirty();                                 // re-align cursor/laser overlay with the camera
   }
 
@@ -245,6 +1058,7 @@
   const toolPan = document.getElementById('toolPan');
   const toolDraw = document.getElementById('toolDraw');
   const toolErase = document.getElementById('toolErase');
+  const toolSel = document.getElementById('toolSel');
   const toolUndo = document.getElementById('toolUndo');
   const toolLaser = document.getElementById('toolLaser');
   const toolNote = document.getElementById('toolNote');
@@ -256,20 +1070,23 @@
   let lastClick = null;                        // last world point pressed on the board (note placement)
 
   function setTool(t) {
+    if (selDrag || marquee) cancelSelGesture(true);   // switching tool closes any selection drag / marquee
     if (noteEdit) commitNoteEditor();          // switching tools closes an open note editor
     tool = t;
     toolPan.classList.toggle('on', t === 'pan');
     toolDraw.classList.toggle('on', t === 'draw');
     toolErase.classList.toggle('on', t === 'erase');
+    toolSel.classList.toggle('on', t === 'sel');
     toolLaser.classList.toggle('on', t === 'laser');
     toolNote.classList.toggle('on', t === 'note');
     toolHl.classList.toggle('on', t === 'hl');
     cv.style.cursor = (t === 'draw' || t === 'laser' || t === 'hl' || t === 'note') ? 'crosshair'
-      : (t === 'erase' ? 'pointer' : 'grab');
+      : (t === 'erase' ? 'pointer' : (t === 'sel' ? 'default' : 'grab'));
   }
   toolPan.addEventListener('click', () => setTool('pan'));
   toolDraw.addEventListener('click', () => setTool('draw'));
   toolErase.addEventListener('click', () => setTool('erase'));
+  toolSel.addEventListener('click', () => setTool('sel'));
   toolLaser.addEventListener('click', () => setTool('laser'));
   toolHl.addEventListener('click', () => setTool('hl'));
   toolNote.addEventListener('click', () => {    // note tool: create a note right away at the last click / viewport centre
@@ -350,8 +1167,15 @@
     if (m.op === 'set') {
       const n = noteById(m.id);
       if (!n) return;
+      if (m.x != null) n.x = +m.x;              // #v14: geometry is mutable now (resize via /api/obj set)
+      if (m.y != null) n.y = +m.y;
+      if (m.w != null) n.w = +m.w;
+      if (m.h != null) n.h = +m.h;
+      if (m.c) n.c = m.c;
+      if (m.seq != null) n.seq = +m.seq;
       n.text = m.text == null ? '' : String(m.text);
       n.dirty = false;
+      if (noteEdit && noteEdit.note === n) layoutNoteEditor(n);
       return;
     }
     if (m.cid && deadCids.has(m.cid)) {        // echo of a provisional note we already discarded
@@ -424,6 +1248,7 @@
     noteEditEl.style.backgroundColor = tint(n.c, 0.25);
   }
   function openNoteEditor(n, isNew) {
+    if (selDrag || marquee) cancelSelGesture(true);   // opening the editor closes any drag / marquee
     if (noteEdit) { if (noteEdit.note === n) return; commitNoteEditor(); }
     noteEdit = { note: n, isNew: !!isNew };
     layoutNoteEditor(n);
@@ -502,10 +1327,8 @@
     }
   }
 
-  // undo the last stroke THIS browser created (never touches other people's strokes)
-  function undoOwn() {
-    if (!myIds.length) return;
-    const id = myIds.pop();
+  // undo: own strokes (old path) + object ops share one stack (#v14 §6)
+  function undoStroke(id) {
     const i = strokes.findIndex(s => s.id === id);
     if (i >= 0) {
       const st = strokes[i];
@@ -518,8 +1341,30 @@
       strokeCount = Math.max(0, strokeCount - 1);
       countEl.textContent = strokeCount + ' strokes';
     }
+    const mi = myIds.indexOf(id);
+    if (mi >= 0) myIds.splice(mi, 1);
     render();
     sendDel([id]);
+  }
+  function undoOwn() {
+    while (undoStack.length) {
+      const e = undoStack.pop();
+      if (typeof e === 'number') { undoStroke(e); return; }   // own stroke id -> old path
+      if (!e) continue;
+      if (e.t === 'move') {
+        const ids = (e.ids || []).filter(id => objOf(id));
+        if (!ids.length) continue;               // all moved objects are gone: skip to the next entry
+        postObj({ op: 'move', ids, dx: r1(-e.dx), dy: r1(-e.dy), cid: 'm_' + uid + ':' + (++moveUniq) });
+        return;
+      }
+      if (e.t === 'set') {
+        if (!objOf(e.id)) continue;
+        postObj(setBodyFromGeom(e.id, e.k, e.prev));
+        return;
+      }
+      if (e.t === 'add') { sendDel([e.id], uid); return; }
+      if (e.t === 'del') { flashState('delete not undoable'); return; }
+    }
   }
 
   // #28: live batched upload — start / deltas / end, one request in flight per stroke
@@ -548,7 +1393,7 @@
         st.sent = pts.length;
         if (res && res.id) {
           st.id = res.id; seen.add(res.id);
-          if (!myIds.includes(res.id)) myIds.push(res.id);   // own stroke -> undoable
+          if (!myIds.includes(res.id)) { myIds.push(res.id); pushUndo(res.id); }   // own stroke -> undoable
         }
         pump(st);
       });
@@ -659,6 +1504,19 @@
       live = true;
       if (stale) render();                        // orphaned live stroke: fall back to #board
     }
+    if (marquee) {                                // #v14 marquee box on #fx (ephemeral, css px)
+      fctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      fctx.globalAlpha = 1;
+      const ax = marquee.x0 * cam.s + cam.tx, ay = marquee.y0 * cam.s + cam.ty;
+      const bx = marquee.x1 * cam.s + cam.tx, by = marquee.y1 * cam.s + cam.ty;
+      const rx = Math.min(ax, bx), ry = Math.min(ay, by), rw2 = Math.abs(bx - ax), rh2 = Math.abs(by - ay);
+      fctx.fillStyle = 'rgba(27,110,243,0.08)';
+      fctx.strokeStyle = '#1B6EF3';
+      fctx.lineWidth = 1.5;
+      fctx.fillRect(rx, ry, rw2, rh2);
+      fctx.strokeRect(rx, ry, rw2, rh2);
+      live = true;
+    }
     if (live) fxDirty();                       // keep ticking while cursors / trails / live hl exist
   }
 
@@ -692,6 +1550,18 @@
     if (ptrs.size === 0) {                     // first pointer only (never during pinch/pan)
       const w = toWorld(e);
       sendCur('pen', w[0], w[1], e.clientX, e.clientY, true);
+    }
+    if (tool === 'sel' && !spaceHeld) {        // #v14 select tool: handles -> object -> marquee
+      if (selDrag || marquee) {                // second finger: cancel the gesture and fall through to pinch/pan
+        const g = selDrag || marquee;
+        const lc = g.lastCss || g.css0;
+        const firstPid = g.pid;
+        cancelSelGesture(true);
+        if (firstPid != null && lc) ptrs.set(firstPid, { x: lc.x, y: lc.y });
+      } else if (ptrs.size === 0) {
+        startSelDown(e);
+        return;
+      }
     }
     if (tool === 'erase') {
       erasing = true;
@@ -728,6 +1598,11 @@
       pump(st);
       return;
     }
+    if (tool === 'pan' && e.shiftKey && !ptrs.size && !marquee && !selDrag) {
+      try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+      beginMarquee(e);                        // Shift+drag in Pan mode = marquee (same code path, §2.5)
+      return;
+    }
     try { cv.setPointerCapture(e.pointerId); } catch (_) {}
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
     pinch = ptrs.size >= 2 ? pinchState() : null;
@@ -745,6 +1620,8 @@
       const w = toWorld(e);
       sendCur('pen', w[0], w[1], e.clientX, e.clientY, false);
     }
+    if (selDrag && e.pointerId === selDrag.pid) { selDragMove(e); return; }   // #v14
+    if (marquee && e.pointerId === marquee.pid) { marqueeMove(e); return; }   // #v14
     if (erasing) { eraseAt(e); return; }
     if (drawing && e.pointerId === drawing.pointerId) {
       const w = toWorld(e);
@@ -786,6 +1663,8 @@
   });
   function pointerEnd(e) {
     if (laserDown && e.pointerId === laserDown.id) { laserDown = null; fxDirty(); return; }
+    if (selDrag && e.pointerId === selDrag.pid) { endSelDrag(e); return; }    // #v14
+    if (marquee && e.pointerId === marquee.pid) { endMarquee(e); return; }    // #v14
     if (erasing) { erasing = false; return; }
     if (drawing && e.pointerId === drawing.pointerId) {
       const st = drawing.st;
@@ -804,10 +1683,39 @@
 
   cv.addEventListener('wheel', e => {
     e.preventDefault();
+    if (selDrag || marquee) cancelSelGesture(true);   // wheel closes any drag / marquee (§2.5)
     if (noteEdit) commitNoteEditor();
     zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015));
     detachIfNeeded(); render();
   }, { passive: false });
+
+  // #v14 keyboard: Space+drag pans in Select mode, Escape cancels/clears, Delete/Backspace deletes
+  window.addEventListener('keydown', e => {
+    if (noteEdit) return;                       // the textarea owns its keys
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+      e.preventDefault();
+      undoOwn();                                // Ctrl/Cmd+Z shares #toolUndo's stack (§6.3)
+      return;
+    }
+    if (e.key === ' ' || e.code === 'Space') {
+      if (tool === 'sel') { spaceHeld = true; e.preventDefault(); }
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (selDrag || marquee) { cancelSelGesture(true); return; }
+      if (sel.size) { sel.clear(); render(); }
+      return;
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (tool === 'sel' && sel.size) { e.preventDefault(); deleteSelection(); }
+    }
+  });
+  window.addEventListener('keyup', e => {
+    if (e.key === ' ' || e.code === 'Space') spaceHeld = false;
+  });
+  window.addEventListener('blur', () => { spaceHeld = false; });
 
   cv.addEventListener('dblclick', ev => {      // double-click a note -> edit it (any tool)
     if (tool === 'note') return;                // the note tool already opened/created on pointerdown
@@ -831,8 +1739,17 @@
   function reset() {
     window.__board.resets++;
     myIds.length = 0;                           // after a snapshot reset we no longer know which strokes are ours
+    undoStack.length = 0;
     strokes.length = 0;
     notes.length = 0;                           // snapshot re-sends every note as a "note" add frame
+    objects.length = 0;                         // #v14: snapshot re-sends shapes/arrows as obj add frames
+    sel.clear();
+    for (const p of pendingMoves.values()) clearTimeout(p.timer);
+    pendingMoves.clear();
+    for (const p of pendingSets.values()) clearTimeout(p.timer);
+    pendingSets.clear();
+    appliedObjSeqs.clear();
+    selDrag = null; marquee = null;
     closeNoteEditor();
     seen.clear();
     byId.clear();
@@ -851,12 +1768,26 @@
     }
     if (m.t === 'note') {                          // stored note object (add/set, live or snapshot)
       upsertNote(m);
+      if (m.op === 'set' && m.id != null) {
+        settlePendingSet(+m.id);
+        if (m.x != null) recomputeAttached(+m.id);   // §3.3/§4.4 attached arrows follow the new bbox
+      }
       render();
+      return;
+    }
+    if (m.t === 'obj') {                           // #v14 shapes/arrows + move/set (doc §8.1)
+      handleObj(m, e.data);
       return;
     }
     if (m.t === 'notedel') {
       const ids = new Set((m.ids || []).map(Number));
-      for (let i = notes.length - 1; i >= 0; i--) if (ids.has(notes[i].id)) notes.splice(i, 1);
+      for (let i = notes.length - 1; i >= 0; i--) {
+        if (ids.has(notes[i].id)) {
+          if (noteEdit && noteEdit.note === notes[i]) closeNoteEditor();
+          notes.splice(i, 1);
+        }
+      }
+      for (const id of ids) { sel.delete(id); settlePendingSet(id); }
       render();
       return;
     }
@@ -912,22 +1843,12 @@
       if (current && m.id === current.id) current = null;
     } else if (m.t === 'del') {
       const ids = new Set((m.ids || []).map(Number));
-      for (let i = strokes.length - 1; i >= 0; i--) {
-        const st = strokes[i];
-        if (ids.has(st.id)) { strokes.splice(i, 1); byId.delete(st.id); seen.delete(st.id); }
-      }
-      for (let i = notes.length - 1; i >= 0; i--) {
-        if (ids.has(notes[i].id)) {
-          if (noteEdit && noteEdit.note === notes[i]) closeNoteEditor();
-          notes.splice(i, 1);
-        }
-      }
-      strokeCount = strokes.length;
-      countEl.textContent = strokeCount + ' strokes';
+      onDelIds(ids);
       render();
     } else if (m.t === 'clear') {
       strokes.length = 0; byId.clear(); current = null; strokeCount = 0;
       countEl.textContent = '0 strokes';
+      for (const id of [...sel]) if (!objOf(id)) sel.delete(id);   // notes/objects survive clear
       render();
     } else if (m.t === 'view') {
       window.__board.views++;

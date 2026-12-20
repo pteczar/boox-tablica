@@ -20,6 +20,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -48,11 +49,19 @@ import org.json.JSONObject;
  * #v13 persistence: optional boardDir -> board.json (schema v1: seq/ep/id high-water marks, camera,
  * strokes with flat pts, notes), restored in start() before bind and saved debounced (2 s after the
  * last mutation, 10 s ceiling) by one daemon thread through board.json.tmp + fsync + rename.
+ * #v14 object layer (design-select-move.md §1/§3/§4.4/§8): objects/objById store for the new kinds
+ * rect/ellipse/line/arrow (shared strokeId counter, history lock), POST /api/obj (move/set/add/z)
+ * and GET /api/objects, the persistent "obj" frame (obj add/set/move/z), acceptDel widened to notes
+ * and objects, snapshot order notes -> objects -> strokes, WebSink.objMoved()/objectsChanged(),
+ * board.json "objects":[...] (schema stays 1, additive key), MAX_OBJECTS 300.
+ * NOTE for the other owners: the design doc prints a duplicate JSON key "w" on shapes (bbox width
+ * and border width). A duplicate key cannot survive any JSON parser, so on the wire the bbox width
+ * is "w" (x,y,w,h) and the shape border width is "bw" (arrows keep "w" = line width, as specified).
  */
 public class BoardServer {
     private static final String TAG = "ONYXSPIKE";
     /** Bump whenever assets/viewer.html changes: stale tabs compare it with their own VER and reload. */
-    public static final String UI_VERSION = "v13-20261220-persist";
+    public static final String UI_VERSION = "v14-20261220-selectmove";
 
     public interface HtmlSource { String html(); }
 
@@ -76,6 +85,19 @@ public class BoardServer {
          * no-op so an older sink (tablet build) keeps compiling and simply ignores notes.
          */
         default void notesChanged() { }
+        /**
+         * #v14: a move was applied (design-select-move §8.4): shift the local copies of these ids
+         * by (dx,dy); seq is the seq of the "obj move" frame. Called exactly once per frame, outside
+         * the history lock, for every id in the frame (the tablet ignores ids it does not hold).
+         * Default no-op so an older sink (tablet build) keeps compiling.
+         */
+        default void objMoved(long seq, long[] ids, float dx, float dy) { }
+        /**
+         * #v14: notes/shapes/arrows changed structurally (add/set/del/move) — refetch
+         * GET /api/objects. Shares the notesChanged() 300 ms throttle (one gate, two sinks), is
+         * called from a private monitor and NEVER while the history lock is held.
+         */
+        default void objectsChanged() { }
     }
     private volatile WebSink webSink;
     public void setWebSink(WebSink s) { webSink = s; }
@@ -116,6 +138,18 @@ public class BoardServer {
     private static final int MAX_LOAD_STROKES = 4_000;    // strokes kept on load (newest win)
     private static final long SAVE_DEBOUNCE_MS = 2_000L;  // flush 2 s after the last mutation
     private static final long SAVE_CEILING_MS = 10_000L;  // ... but at least every 10 s while dirty
+    // ---- #v14 object layer tunables (design-select-move §0.4 / §8.5) ----
+    private static final int MAX_OBJ_BODY = 4_096;        // /api/obj: one object op (413)
+    private static final int MAX_OBJECTS = 300;           // #v14: shapes + arrows per board (507)
+    private static final int MAX_MOVE_IDS = 200;          // #v14: ids per move op (400)
+    private static final float MAX_MOVE = 4_000f;         // #v14: |dx|,|dy| cap, then the board-box clamp
+    private static final float MIN_SHAPE = 20f;           // #v14: min rect/ellipse w,h and min line/arrow length
+    private static final float MAX_SHAPE_SIDE = 4_000f;   // #v14: shape w,h cap
+    private static final float ARROW_MARGIN = 6f;         // #v14: an attached arrow end sits this far outside
+    private static final float DEF_FILL = 0.15f;          // #v14: default shape fill alpha
+    private static final float MAX_FILL = 0.4f;           // #v14: fill alpha cap
+    private static final float DEF_BORDER = 2f;           // #v14: default shape border width
+    private static final float DEF_ARROW_W = 3f;          // #v14: default arrow line width
 
     // ---- #v10 SSE state (guarded by synchronized (history), except the map below) ----
     private long seq = 0;                                 // last assigned persistent-frame seq (starts at 1)
@@ -193,10 +227,39 @@ public class BoardServer {
     private final HashMap<Long, Note> noteById = new HashMap<>();
     /** #v12: note add idempotency: client cid -> note id (a retried add never duplicates a note). */
     private final HashMap<String, Long> noteCidToId = new HashMap<>();
+
+    /**
+     * #v14: one board object (design-select-move §1.1). Guarded by the history lock, like
+     * {@link #history} and {@link #notes}. New kinds: rect, ellipse, line (bbox objects: {@code
+     * x,y,w,h} + {@code rev}) and arrow ({@code x1..y2} + {@code attachA/attachB}, 0 = none).
+     * {@code id} comes from the shared {@link #strokeId} counter, {@code seq} is the seq of the
+     * object's last add/z frame. {@code bw} is the border width (shapes) / line width (arrow),
+     * wire key "bw" for shapes and "w" for arrows; {@code f} is the shape fill alpha.
+     */
+    private static final class Obj {
+        long id; long seq;
+        String uid = "";
+        int pg;
+        String k = "";              // "rect" | "ellipse" | "line" | "arrow"
+        float x, y, w, h;           // bbox kinds (line: normalised bbox + rev)
+        int rev;                    // line only: 0 -> (x,y)-(x+w,y+h), 1 -> (x+w,y)-(x,y+h)
+        float x1, y1, x2, y2;       // arrow only
+        String color = "#111111";
+        float bw = DEF_BORDER;      // border width (shapes) / line width (arrow), clamp 1..12
+        float f = DEF_FILL;         // fill alpha, rect+ellipse only, clamp 0..0.4
+        long attachA, attachB;      // arrow only: note/shape id or 0 (none)
+    }
+    /** #v14: objects in layer order (shapes in seq order, then arrows in seq order). History lock guards all. */
+    private final List<Obj> objects = new ArrayList<>();
+    private final HashMap<Long, Obj> objById = new HashMap<>();
+    /** #v14: object add idempotency: client cid -> object id (a retried add never duplicates an object). */
+    private final HashMap<String, Long> objCidToId = new HashMap<>();
+
     /** #v12: WebSink.notesChanged() throttle — own monitor, never taken while holding the history lock. */
     private final Object notesSinkLock = new Object();
     private long notesSinkMs = 0L;              // time of the last notesChanged() call
     private boolean notesSinkPending = false;   // a change was coalesced away and still has to fire
+    private boolean objectsSinkPending = false; // #v14: same, for WebSink.objectsChanged()
 
     // ---- #v13 persistence state: saveLock guards the debounce/ceiling timers, saveIO serializes disk I/O ----
     private final Object saveLock = new Object();
@@ -319,18 +382,31 @@ public class BoardServer {
                     continue;
                 }
 
+                // #v14: read-only object list for the tablet (WebSink.objectsChanged -> one refetch).
+                // MUST sit before the POST prefix block: "/api/obj" would swallow "/api/objects"
+                // (design-select-move §0.5.1). Never consumes a seq.
+                if (path.startsWith("/api/objects")) {
+                    writeResponse(o, 200, "OK", "application/json",
+                            objectsJson().getBytes(StandardCharsets.UTF_8), keepAlive, "no-store");
+                    if (!keepAlive) break;
+                    continue;
+                }
+
                 // #24/#25: web strokes arrive as JSON POSTs (world coords); /api/del erases strokes
                 // #v11: /api/cur posts ephemeral cursor presence (never stored, never replayed)
                 // #v12: /api/note posts persistent sticky-note ops (add/set/del)
+                // #v14: /api/obj posts persistent object ops (move/set/add/z)
                 if (path.startsWith("/api/stroke") || path.startsWith("/api/del")
                         || path.startsWith("/api/ev") || path.startsWith("/api/cur")
-                        || path.startsWith("/api/note")) {
+                        || path.startsWith("/api/note") || path.startsWith("/api/obj")) {
                     boolean ev = path.startsWith("/api/ev");
                     boolean del = path.startsWith("/api/del");
                     boolean curReq = path.startsWith("/api/cur");
                     boolean noteReq = path.startsWith("/api/note");
+                    boolean objReq = path.startsWith("/api/obj");
                     int bodyCap = curReq ? MAX_CUR_BODY
-                            : (noteReq ? MAX_NOTE_BODY : (del ? MAX_DEL_BODY : MAX_BODY));
+                            : (objReq ? MAX_OBJ_BODY
+                            : (noteReq ? MAX_NOTE_BODY : (del ? MAX_DEL_BODY : MAX_BODY)));
                     if (!del && contentLength > bodyCap) {           // #v10: body cap -> 413 (/api/cur: 1 KB, /api/note: 4 KB); /api/del still clamps
                         sendError(o, 413, "Payload Too Large", "too_large");
                         break;                                       // error responses are Connection: close
@@ -360,12 +436,21 @@ public class BoardServer {
 
                     int status = 200;
                     String statusText = "OK";
-                    String ct = (ev || curReq || noteReq) ? "application/json" : "text/plain";
+                    String ct = (ev || curReq || noteReq || objReq) ? "application/json" : "text/plain";
                     String respBody;
                     if (curReq) {                                    // #v11: ephemeral, dispatched first
                         if (jo == null) { sendError(o, 400, "Bad Request", "bad_json"); break; }
                         acceptCur(payload);                           // never takes the history lock
                         respBody = "{\"ok\":true}";
+                    } else if (objReq) {                             // #v14: object layer, persistent
+                        if (jo == null) { sendError(o, 400, "Bad Request", "bad_json"); break; }
+                        ObjResult or = acceptObj(payload);
+                        if (or.status != 200) {
+                            sendError(o, or.status,
+                                    or.status == 507 ? "Insufficient Storage" : "Bad Request", or.body);
+                            break;
+                        }
+                        respBody = or.body;
                     } else if (noteReq) {                            // #v12: sticky notes, persistent
                         if (jo == null) { sendError(o, 400, "Bad Request", "bad_json"); break; }
                         respBody = acceptNote(payload);               // null -> note table full (507)
@@ -680,6 +765,15 @@ public class BoardServer {
                     .append("\n\n");
             if (sb.length() >= chunkBytes) { out.add(sb.toString()); sb.setLength(0); }
         }
+        // #v14: then objects — shapes, then arrows, each in seq order — after the notes (so an arrow
+        // can resolve its attach on the first draw) and before the strokes (design §8.1).
+        for (Obj o : objectsLayerOrderLocked()) {
+            long os = ++seq;
+            sb.append("id: ").append(os).append("\ndata: ")
+                    .append(objJson(os, "add", o, true, null))
+                    .append("\n\n");
+            if (sb.length() >= chunkBytes) { out.add(sb.toString()); sb.setLength(0); }
+        }
         for (Stroke st : history) {
             if (st.pts.isEmpty()) continue;
             float[] p0 = st.pts.get(0);
@@ -834,17 +928,22 @@ public class BoardServer {
             for (Note n : notes) {
                 if (!first) b.append(',');
                 first = false;
-                b.append("{\"id\":").append(n.id)
-                        .append(",\"uid\":\"").append(n.uid).append('"')     // uid is [A-Za-z0-9_-] only
-                        .append(",\"pg\":").append(n.pg)
-                        .append(",\"seq\":").append(n.seq);
-                b.append(String.format(Locale.US, ",\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,\"c\":\"%s\",\"text\":%s",
-                        n.x, n.y, n.w, n.h, n.color, jsonStr(n.text)));
-                b.append('}');
+                noteEntryJson(b, n);
             }
         }
         b.append("]}");
         return b.toString();
+    }
+
+    /** #v12/#v14: one note in GET /api/notes and in the "notes" array of GET /api/objects. */
+    private static void noteEntryJson(StringBuilder b, Note n) {
+        b.append("{\"id\":").append(n.id)
+                .append(",\"uid\":\"").append(n.uid).append('"')     // uid is [A-Za-z0-9_-] only
+                .append(",\"pg\":").append(n.pg)
+                .append(",\"seq\":").append(n.seq);
+        b.append(String.format(Locale.US, ",\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,\"c\":\"%s\",\"text\":%s",
+                n.x, n.y, n.w, n.h, n.color, jsonStr(n.text)));
+        b.append('}');
     }
 
     /**
@@ -968,6 +1067,7 @@ public class BoardServer {
                     if (changed) {                                         // identical retry: no frame, no seq
                         long s = ++seq;
                         pushLocked(s, noteJson(s, "set", n, false, null));
+                        arrowFixForLocked(n.id);                       // #v14: attached arrows follow the new bbox
                     }
                 }
                 if (!changed) return "{\"ok\":true}";
@@ -1036,42 +1136,735 @@ public class BoardServer {
         return b.toString();
     }
 
+    // ---- #v14: object layer (design-select-move §1, §3, §4.4, §8) ----
+
+    /** #v14: result of a /api/obj op — HTTP status + reply body (or the error code when status != 200). */
+    private static final class ObjResult {
+        final int status; final String body;
+        ObjResult(int st, String b) { status = st; body = b; }
+    }
+    private static final ObjResult OBJ_BAD = new ObjResult(400, "bad_obj");
+    private static final ObjResult OBJ_FULL = new ObjResult(507, "too_many_objects");
+    private static ObjResult objOk(String body) { return new ObjResult(200, body); }
+
+    /**
+     * #v14: GET /api/objects body — {"seq":N,"notes":[...],"objects":[...]} (design §8.2). seq is the
+     * broadcast seq at the moment the body was built (same lock), so a client can drop the objMoved
+     * frames it already contains. Read-only: never takes a seq, never touches the ring. Notes and
+     * objects are emitted in seq order. (Strokes are deliberately NOT in this body — the tablet
+     * keeps ink in its own buffer and the design's wire contract has no strokes here.)
+     */
+    private String objectsJson() {
+        StringBuilder b = new StringBuilder(512);
+        synchronized (history) {
+            b.append("{\"seq\":").append(seq).append(",\"notes\":[");
+            ArrayList<Note> ns = new ArrayList<>(notes);
+            Collections.sort(ns, new Comparator<Note>() {
+                @Override public int compare(Note x, Note y) { return Long.compare(x.seq, y.seq); }
+            });
+            boolean first = true;
+            for (Note n : ns) {
+                if (!first) b.append(',');
+                first = false;
+                noteEntryJson(b, n);
+            }
+            b.append("],\"objects\":[");
+            ArrayList<Obj> os = new ArrayList<>(objects);
+            Collections.sort(os, new Comparator<Obj>() {
+                @Override public int compare(Obj x, Obj y) { return Long.compare(x.seq, y.seq); }
+            });
+            first = true;
+            for (Obj o : os) {
+                if (!first) b.append(',');
+                first = false;
+                objEntryJson(b, o);
+            }
+            b.append("]}");
+        }
+        return b.toString();
+    }
+
+    /** #v14: objects in paint order — shapes (rect/ellipse/line) by seq, then arrows by seq (§1.5). */
+    private ArrayList<Obj> objectsLayerOrderLocked() {
+        ArrayList<Obj> shapes = new ArrayList<>(objects.size());
+        ArrayList<Obj> arrows = new ArrayList<>();
+        for (Obj o : objects) {
+            if ("arrow".equals(o.k)) arrows.add(o);
+            else shapes.add(o);
+        }
+        Comparator<Obj> bySeq = new Comparator<Obj>() {
+            @Override public int compare(Obj x, Obj y) { return Long.compare(x.seq, y.seq); }
+        };
+        Collections.sort(shapes, bySeq);
+        Collections.sort(arrows, bySeq);
+        shapes.addAll(arrows);
+        return shapes;
+    }
+
+    /**
+     * #v14: geometry/style body of one object, shared by frames, GET /api/objects and board.json.
+     * Shapes: x,y,w,h (line: + rev), c, bw (border width), f (rect/ellipse only). Arrows: x1..y2,
+     * c, w (line width), attach{a,b}. {@code alwaysRev} emits rev:0 for rect/ellipse too (the list
+     * form of the design §1.4 / §8.2).
+     */
+    private static void objGeomBody(StringBuilder b, Obj o, boolean alwaysRev) {
+        if ("arrow".equals(o.k)) {
+            b.append(",\"x1\":"); num(b, o.x1);
+            b.append(",\"y1\":"); num(b, o.y1);
+            b.append(",\"x2\":"); num(b, o.x2);
+            b.append(",\"y2\":"); num(b, o.y2);
+            b.append(",\"c\":\"").append(o.color).append('"');
+            b.append(",\"w\":"); num(b, o.bw);
+            b.append(",\"attach\":{\"a\":").append(o.attachA > 0L ? Long.toString(o.attachA) : "null")
+                    .append(",\"b\":").append(o.attachB > 0L ? Long.toString(o.attachB) : "null").append('}');
+        } else {
+            b.append(",\"x\":"); num(b, o.x);
+            b.append(",\"y\":"); num(b, o.y);
+            b.append(",\"w\":"); num(b, o.w);
+            b.append(",\"h\":"); num(b, o.h);
+            if (alwaysRev || "line".equals(o.k)) b.append(",\"rev\":").append(o.rev);
+            b.append(",\"c\":\"").append(o.color).append('"');
+            b.append(",\"bw\":"); num(b, o.bw);
+            if (!"line".equals(o.k)) b.append(String.format(Locale.US, ",\"f\":%.2f", o.f));
+        }
+    }
+
+    /**
+     * #v14: one persistent obj frame (design §8.1). Caller holds the history lock and has already
+     * taken {@code s}. {@code op} is "add" or "set"; {@code snap} marks a snapshot frame; {@code cid}
+     * is echoed on the live add frame only (like notes).
+     */
+    private String objJson(long s, String op, Obj o, boolean snap, String cid) {
+        StringBuilder b = new StringBuilder(192);
+        b.append("{\"t\":\"obj\",\"seq\":").append(s)
+                .append(",\"ep\":").append(epoch)
+                .append(",\"op\":\"").append(op).append('"')
+                .append(",\"k\":\"").append(o.k).append('"')
+                .append(",\"id\":").append(o.id)
+                .append(",\"uid\":\"").append(o.uid).append('"')          // uid is [A-Za-z0-9_-] only
+                .append(",\"pg\":").append(o.pg);
+        objGeomBody(b, o, false);
+        if (cid != null && !cid.isEmpty() && !snap) b.append(",\"cid\":\"").append(cid).append('"');
+        if (snap) b.append(",\"sn\":1");
+        b.append('}');
+        return b.toString();
+    }
+
+    /** #v14: one object in GET /api/objects and board.json (design §1.4 / §8.2). */
+    private static void objEntryJson(StringBuilder b, Obj o) {
+        b.append("{\"id\":").append(o.id)
+                .append(",\"k\":\"").append(o.k).append('"')
+                .append(",\"uid\":\"").append(o.uid).append('"')
+                .append(",\"pg\":").append(o.pg)
+                .append(",\"seq\":").append(o.seq);
+        objGeomBody(b, o, true);
+        b.append('}');
+    }
+
+    /** #v14: the single "obj move" frame (design §3.1 / §8.1); upd is omitted when no arrow changed. */
+    private String objMoveJson(long s, ArrayList<Long> ids, float dx, float dy, String uid,
+                               String cid, String upd) {
+        StringBuilder b = new StringBuilder(160);
+        b.append("{\"t\":\"obj\",\"seq\":").append(s)
+                .append(",\"ep\":").append(epoch)
+                .append(",\"op\":\"move\",\"ids\":[");
+        for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) b.append(',');
+            b.append(ids.get(i).longValue());
+        }
+        b.append("],\"dx\":"); num(b, dx);
+        b.append(",\"dy\":"); num(b, dy);
+        b.append(",\"uid\":\"").append(uid).append('"');
+        if (cid != null && !cid.isEmpty()) b.append(",\"cid\":\"").append(cid).append('"');
+        if (upd != null && upd.length() > 0) b.append(",\"upd\":[").append(upd).append(']');
+        b.append('}');
+        return b.toString();
+    }
+
+    /** #v14: the optional z frame (design §3.5). */
+    private String objZJson(long s, long id, String z, String uid) {
+        return "{\"t\":\"obj\",\"seq\":" + s + ",\"ep\":" + epoch + ",\"op\":\"z\",\"id\":" + id
+                + ",\"z\":\"" + z + "\",\"uid\":\"" + uid + "\"}";
+    }
+
+    /** #v14: what an id refers to (1 = note, 2 = object, 3 = stroke, 0 = unknown). Caller holds history. */
+    private int idKindLocked(long id) {
+        if (noteById.containsKey(Long.valueOf(id))) return 1;
+        if (objById.containsKey(Long.valueOf(id))) return 2;
+        for (Stroke st : history) if (st.id == id) return 3;
+        return 0;
+    }
+
+    /** #v14: true when {@code id} is an existing note or shape — the only legal arrow attach targets (§4.8). */
+    private boolean isAttachTargetLocked(long id) {
+        if (id <= 0L) return false;
+        if (noteById.containsKey(Long.valueOf(id))) return true;
+        Obj o = objById.get(Long.valueOf(id));
+        return o != null && !"arrow".equals(o.k);
+    }
+
+    /** #v14: bbox {x,y,w,h} of an attach target (note or shape); null = dangling / stroke / arrow (§4.5). */
+    private float[] bboxOfIdLocked(long id) {
+        if (id <= 0L) return null;
+        Note n = noteById.get(Long.valueOf(id));
+        if (n != null) return new float[]{n.x, n.y, n.w, n.h};
+        Obj o = objById.get(Long.valueOf(id));
+        if (o != null && !"arrow".equals(o.k)) return new float[]{o.x, o.y, o.w, o.h};
+        return null;
+    }
+
+    /**
+     * #v14: design §4.4 edgePoint — border point of the bbox (bx,by,bw,bh) along centre -> (tx,ty),
+     * ARROW_MARGIN outside. Line-for-line port of the reference JS.
+     */
+    private static float[] edgePoint(float bx, float by, float bw, float bh, float tx, float ty) {
+        double cx = bx + bw / 2.0, cy = by + bh / 2.0;
+        double dx = tx - cx, dy = ty - cy;
+        if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return new float[]{(float) cx, (float) cy};
+        double hw = bw / 2.0 + ARROW_MARGIN, hh = bh / 2.0 + ARROW_MARGIN;
+        double k = Math.min(hw / Math.max(1e-6, Math.abs(dx)), hh / Math.max(1e-6, Math.abs(dy)));
+        return new float[]{(float) (cx + dx * k), (float) (cy + dy * k)};
+    }
+
+    /**
+     * #v14: design §4.4 arrowEnds — the reference JS ported line for line, rounded to 0.1 (r1).
+     * Caller holds the history lock. Rule (c): a missing target is null, endpoints unchanged.
+     */
+    private float[] arrowEndsLocked(Obj a) {
+        float[] A = bboxOfIdLocked(a.attachA);
+        float[] B = bboxOfIdLocked(a.attachB);
+        double x1 = a.x1, y1 = a.y1, x2 = a.x2, y2 = a.y2;
+        double cAx = A != null ? A[0] + A[2] / 2.0 : x1;
+        double cAy = A != null ? A[1] + A[3] / 2.0 : y1;
+        double cBx = B != null ? B[0] + B[2] / 2.0 : x2;
+        double cBy = B != null ? B[1] + B[3] / 2.0 : y2;
+        if (A != null) {
+            float[] p = edgePoint(A[0], A[1], A[2], A[3],
+                    (float) (B != null ? cBx : x2), (float) (B != null ? cBy : y2));
+            x1 = p[0]; y1 = p[1];
+        }
+        if (B != null) {
+            float[] p = edgePoint(B[0], B[1], B[2], B[3],
+                    (float) (A != null ? cAx : x1), (float) (A != null ? cAy : y1));
+            x2 = p[0]; y2 = p[1];
+        }
+        return new float[]{r1((float) x1), r1((float) y1), r1((float) x2), r1((float) y2)};
+    }
+
+    /**
+     * #v14: re-points every arrow attached to {@code targetId} after its bbox moved or resized
+     * (design §3.1.6 / §3.3: same values the clients compute locally, no extra frames). Caller
+     * holds the history lock.
+     */
+    private void arrowFixForLocked(long targetId) {
+        for (Obj a : objects) {
+            if (!"arrow".equals(a.k)) continue;
+            if (a.attachA != targetId && a.attachB != targetId) continue;
+            float[] e = arrowEndsLocked(a);
+            a.x1 = e[0]; a.y1 = e[1]; a.x2 = e[2]; a.y2 = e[3];
+        }
+    }
+
+    /** #v14: 0.1 world-unit rounding (design §4.4 r1); NaN/inf -> 0. */
+    private static float r1(float v) {
+        if (Float.isNaN(v) || Float.isInfinite(v)) return 0f;
+        float r = Math.round(v * 10f) / 10f;
+        return r == 0f ? 0f : r;
+    }
+
+    /** #v14: finite delta capped at ±MAX_MOVE (design §0.4); NaN/inf -> 0. */
+    private static float clampMove(double v) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return 0f;
+        if (v > MAX_MOVE) v = MAX_MOVE;
+        if (v < -MAX_MOVE) v = -MAX_MOVE;
+        return (float) v;
+    }
+
+    /** #v14: truncate toward zero to 0.1 (keeps a clamped delta inside the box and wire-exact). */
+    private static float trunc1(float v) {
+        if (Float.isNaN(v) || Float.isInfinite(v)) return 0f;
+        double r = v >= 0f ? Math.floor(v * 10.0) / 10.0 : Math.ceil(v * 10.0) / 10.0;
+        return (float) r;
+    }
+
+    /**
+     * #v14: shrinks one delta so [min,max]+delta stays inside the board box [-500,8000] (design
+     * §3.1 rule 4: one delta for all ids, so clients stay exact). When the union already sticks
+     * out of the box, only moves that make it worse are refused.
+     */
+    private static float fitDelta(float d, float min, float max) {
+        float hi = 8000f - max, lo = -500f - min;
+        d = Math.min(d, Math.max(0f, hi));
+        d = Math.max(d, Math.min(0f, lo));
+        return trunc1(d);
+    }
+
+    private static double segLen(float x1, float y1, float x2, float y2) {
+        double dx = x2 - x1, dy = y2 - y1;
+        return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    /** #v14: one attach end from {"attach":{"a":ID|null,"b":ID|null}}; 0 when absent or null. */
+    private static long parseAttachEnd(JSONObject j, String key) {
+        JSONObject at = j.optJSONObject("attach");
+        if (at == null || !hasVal(at, key)) return 0L;
+        long v = at.optLong(key, 0L);
+        return v > 0L ? v : 0L;
+    }
+
+    /**
+     * #v14: POST /api/obj dispatch (design §3, §4.2, §5.1, §8.3).
+     *   {"op":"move","uid":..,"ids":[..],"dx":..,"dy":..,"cid":..} -> {"ok":true,"n":N}
+     *   {"op":"set","uid":..,"id":N,...geometry...}                 -> {"ok":true}
+     *   {"op":"add","k":"rect"|"ellipse"|"line"|"arrow","uid":..,..} -> {"ok":true,"id":N}
+     *   {"op":"z","uid":..,"id":N,"z":"front"|"back"}               -> {"ok":true}
+     * No author check (last-writer-wins, same as /api/del and /api/note). An op that changes
+     * nothing burns no seq and emits no frame (retry-safe).
+     */
+    private ObjResult acceptObj(String body) {
+        try {
+            JSONObject j = new JSONObject(utf8Body(body));
+            String op = j.optString("op", "");
+            if ("move".equals(op)) return objMove(j);
+            if ("set".equals(op)) return objSet(j);
+            if ("add".equals(op)) return objAdd(j);
+            if ("z".equals(op)) return objZ(j);
+            return OBJ_BAD;
+        } catch (Throwable t) {
+            Log.w(TAG, "OBJ fail " + t);
+            return OBJ_BAD;
+        }
+    }
+
+    /** #v14: {"op":"move"} — one frame, one seq, zero pt frames (design §3.1). */
+    private ObjResult objMove(JSONObject j) {
+        String uid = sanitizeUid(j.optString("uid", ""));
+        if (uid.isEmpty()) return OBJ_BAD;                               // design §3.1 rule 1
+        JSONArray idsA = j.optJSONArray("ids");
+        if (idsA == null || idsA.length() < 1 || idsA.length() > MAX_MOVE_IDS) return OBJ_BAD;
+        LinkedHashSet<Long> want = new LinkedHashSet<>();
+        for (int i = 0; i < idsA.length(); i++) {
+            long id = idsA.optLong(i, 0L);
+            if (id > 0L) want.add(Long.valueOf(id));
+        }
+        if (want.isEmpty()) return OBJ_BAD;
+        float dx = r1(clampMove(j.optDouble("dx", 0.0)));
+        float dy = r1(clampMove(j.optDouble("dy", 0.0)));
+        String cid = optCid(j);
+        long s = 0L;
+        ArrayList<Long> movedIds = new ArrayList<>();
+        StringBuilder upd = new StringBuilder();
+        boolean anyObj = false;
+        synchronized (history) {
+            HashMap<Long, Stroke> byId = new HashMap<>();
+            for (Stroke st : history) {
+                Long lid = Long.valueOf(st.id);
+                if (want.contains(lid)) byId.put(lid, st);
+            }
+            ArrayList<Stroke> fs = new ArrayList<>();
+            ArrayList<Note> fn = new ArrayList<>();
+            ArrayList<Obj> fo = new ArrayList<>();
+            for (Long lid : want) {                                     // request order, found only
+                Stroke st = byId.get(lid);
+                if (st != null) { fs.add(st); movedIds.add(lid); continue; }
+                Note n = noteById.get(lid);
+                if (n != null) { fn.add(n); movedIds.add(lid); continue; }
+                Obj o = objById.get(lid);
+                if (o != null) { fo.add(o); movedIds.add(lid); }
+            }
+            if (movedIds.isEmpty() || (dx == 0f && dy == 0f)) {
+                return objOk("{\"ok\":true,\"n\":0}");                  // no seq, no frame
+            }
+            // union bbox of everything that moves -> shrink dx,dy uniformly into the board box
+            float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE;
+            float maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+            for (Stroke st : fs) {
+                for (float[] p : st.pts) {
+                    if (p[0] < minX) minX = p[0];
+                    if (p[0] > maxX) maxX = p[0];
+                    if (p[1] < minY) minY = p[1];
+                    if (p[1] > maxY) maxY = p[1];
+                }
+            }
+            for (Note n : fn) {
+                if (n.x < minX) minX = n.x;
+                if (n.x + n.w > maxX) maxX = n.x + n.w;
+                if (n.y < minY) minY = n.y;
+                if (n.y + n.h > maxY) maxY = n.y + n.h;
+            }
+            for (Obj o : fo) {
+                if ("arrow".equals(o.k)) {
+                    float ax = Math.min(o.x1, o.x2), bx = Math.max(o.x1, o.x2);
+                    float ay = Math.min(o.y1, o.y2), by = Math.max(o.y1, o.y2);
+                    if (ax < minX) minX = ax;
+                    if (bx > maxX) maxX = bx;
+                    if (ay < minY) minY = ay;
+                    if (by > maxY) maxY = by;
+                } else {
+                    if (o.x < minX) minX = o.x;
+                    if (o.x + o.w > maxX) maxX = o.x + o.w;
+                    if (o.y < minY) minY = o.y;
+                    if (o.y + o.h > maxY) maxY = o.y + o.h;
+                }
+            }
+            dx = fitDelta(dx, minX, maxX);
+            dy = fitDelta(dy, minY, maxY);
+            if (dx == 0f && dy == 0f) return objOk("{\"ok\":true,\"n\":0}");
+            // mutate in place
+            for (Stroke st : fs) {
+                for (float[] p : st.pts) { p[0] = r1(p[0] + dx); p[1] = r1(p[1] + dy); }
+            }
+            for (Note n : fn) { n.x = r1(n.x + dx); n.y = r1(n.y + dy); }
+            for (Obj o : fo) {
+                if ("arrow".equals(o.k)) {
+                    o.x1 = r1(o.x1 + dx); o.y1 = r1(o.y1 + dy);
+                    o.x2 = r1(o.x2 + dx); o.y2 = r1(o.y2 + dy);
+                } else {
+                    o.x = r1(o.x + dx); o.y = r1(o.y + dy);
+                }
+            }
+            anyObj = !fn.isEmpty() || !fo.isEmpty();
+            // arrow fix-up (design §3.1 rule 6): moved arrows + arrows attached to a moved object,
+            // recomputed against the new bboxes and carried as "upd" in the same frame
+            HashSet<Long> movedSet = new HashSet<>(movedIds);
+            for (Obj o : objects) {
+                if (!"arrow".equals(o.k)) continue;
+                boolean hit = movedSet.contains(Long.valueOf(o.id))
+                        || (o.attachA > 0L && movedSet.contains(Long.valueOf(o.attachA)))
+                        || (o.attachB > 0L && movedSet.contains(Long.valueOf(o.attachB)));
+                if (!hit) continue;
+                float[] e = arrowEndsLocked(o);
+                if (Math.abs(e[0] - o.x1) > 1e-4f || Math.abs(e[1] - o.y1) > 1e-4f
+                        || Math.abs(e[2] - o.x2) > 1e-4f || Math.abs(e[3] - o.y2) > 1e-4f) {
+                    o.x1 = e[0]; o.y1 = e[1]; o.x2 = e[2]; o.y2 = e[3];
+                    if (upd.length() > 0) upd.append(',');
+                    upd.append("{\"id\":").append(o.id).append(",\"x1\":"); num(upd, o.x1);
+                    upd.append(",\"y1\":"); num(upd, o.y1);
+                    upd.append(",\"x2\":"); num(upd, o.x2);
+                    upd.append(",\"y2\":"); num(upd, o.y2);
+                    upd.append('}');
+                }
+            }
+            s = ++seq;
+            pushLocked(s, objMoveJson(s, movedIds, dx, dy, uid, cid, upd.toString()));
+        }
+        scheduleFlush();
+        long[] arr = new long[movedIds.size()];
+        for (int i = 0; i < arr.length; i++) arr[i] = movedIds.get(i).longValue();
+        WebSink ws = webSink;
+        if (ws != null) {                                               // once per frame, outside the lock
+            try { ws.objMoved(s, arr, dx, dy); } catch (Throwable t) { Log.w(TAG, "OBJ_SINK " + t); }
+        }
+        if (anyObj) objectsToSink();                                    // after objMoved (design §8.4)
+        Log.i(TAG, "OBJ_MOVE seq=" + s + " n=" + arr.length + " dx=" + dx + " dy=" + dy + " uid=" + uid);
+        return objOk("{\"ok\":true,\"n\":" + arr.length + "}");
+    }
+
+    /** #v14: {"op":"set"} — note -> the /api/note set path; rect/ellipse/line/arrow -> full obj set frame. */
+    private ObjResult objSet(JSONObject j) {
+        long id = j.optLong("id", 0L);
+        if (id <= 0L) return OBJ_BAD;
+        String uid = sanitizeUid(j.optString("uid", ""));
+        int kind;
+        synchronized (history) { kind = idKindLocked(id); }
+        if (kind == 0) return objOk("{\"ok\":true}");                   // unknown / deleted: silent, no seq
+        if (kind == 3) return OBJ_BAD;                                  // strokes are not resizable in v1
+        if (kind == 1) {                                                // note -> delegate (design §3.3)
+            JSONObject nj = new JSONObject();
+            try {
+                nj.put("op", "set");
+                nj.put("uid", uid);
+                nj.put("id", id);
+                boolean any = false;
+                String[] keys = {"x", "y", "w", "h", "c", "text"};
+                for (String kk : keys) {
+                    if (hasVal(j, kk)) { nj.put(kk, j.get(kk)); any = true; }
+                }
+                if (!any) return OBJ_BAD;
+            } catch (Throwable t) {
+                return OBJ_BAD;
+            }
+            // acceptNote is synchronized on this and takes the history lock itself: never call it
+            // while holding history (lock order is always this -> history).
+            String r = acceptNote(nj.toString());
+            if (r == null) return objOk("{\"ok\":true}");
+            if (r.startsWith("{\"ok\":false")) return OBJ_BAD;
+            return objOk("{\"ok\":true}");
+        }
+        boolean changed = false;
+        long s = 0L;
+        String k = "";
+        synchronized (history) {
+            Obj o = objById.get(Long.valueOf(id));
+            if (o == null) return objOk("{\"ok\":true}");
+            k = o.k;
+            if ("arrow".equals(k)) {
+                float nx1 = hasVal(j, "x1") ? clampCoord(j.optDouble("x1", 0.0)) : o.x1;
+                float ny1 = hasVal(j, "y1") ? clampCoord(j.optDouble("y1", 0.0)) : o.y1;
+                float nx2 = hasVal(j, "x2") ? clampCoord(j.optDouble("x2", 0.0)) : o.x2;
+                float ny2 = hasVal(j, "y2") ? clampCoord(j.optDouble("y2", 0.0)) : o.y2;
+                float nbw = hasVal(j, "w") ? clampF(j.optDouble("w", o.bw), 1.0, 12.0, o.bw) : o.bw;
+                String nc = hasVal(j, "c") ? paletteHex(j.optString("c", o.color)) : o.color;
+                long na = o.attachA, nb = o.attachB;
+                if (hasVal(j, "attach")) {
+                    na = parseAttachEnd(j, "a");
+                    nb = parseAttachEnd(j, "b");
+                    if (!isAttachTargetLocked(na)) na = 0L;             // never inferred, validated (§3.3)
+                    if (!isAttachTargetLocked(nb)) nb = 0L;
+                }
+                Obj t = new Obj();
+                t.k = o.k; t.x1 = nx1; t.y1 = ny1; t.x2 = nx2; t.y2 = ny2;
+                t.attachA = na; t.attachB = nb;
+                float[] e = arrowEndsLocked(t);
+                nx1 = e[0]; ny1 = e[1]; nx2 = e[2]; ny2 = e[3];
+                if (segLen(nx1, ny1, nx2, ny2) < MIN_SHAPE) return OBJ_BAD;
+                if (Math.abs(nx1 - o.x1) > 1e-4f || Math.abs(ny1 - o.y1) > 1e-4f
+                        || Math.abs(nx2 - o.x2) > 1e-4f || Math.abs(ny2 - o.y2) > 1e-4f
+                        || Math.abs(nbw - o.bw) > 1e-4f || !nc.equals(o.color)
+                        || na != o.attachA || nb != o.attachB) changed = true;
+                if (changed) {
+                    o.x1 = nx1; o.y1 = ny1; o.x2 = nx2; o.y2 = ny2;
+                    o.bw = nbw; o.color = nc; o.attachA = na; o.attachB = nb;
+                    s = ++seq;
+                    pushLocked(s, objJson(s, "set", o, false, null));
+                }
+            } else {
+                boolean line = "line".equals(k);
+                float nx = hasVal(j, "x") ? clampCoord(j.optDouble("x", 0.0)) : o.x;
+                float ny = hasVal(j, "y") ? clampCoord(j.optDouble("y", 0.0)) : o.y;
+                float nw, nh;
+                if (line) {
+                    nw = hasVal(j, "w") ? clampF(j.optDouble("w", o.w), 0.0, MAX_SHAPE_SIDE, o.w) : o.w;
+                    nh = hasVal(j, "h") ? clampF(j.optDouble("h", o.h), 0.0, MAX_SHAPE_SIDE, o.h) : o.h;
+                } else {
+                    nw = hasVal(j, "w") ? clampF(j.optDouble("w", o.w), MIN_SHAPE, MAX_SHAPE_SIDE, o.w) : o.w;
+                    nh = hasVal(j, "h") ? clampF(j.optDouble("h", o.h), MIN_SHAPE, MAX_SHAPE_SIDE, o.h) : o.h;
+                }
+                int nrev = hasVal(j, "rev") ? (j.optInt("rev", o.rev) != 0 ? 1 : 0) : o.rev;
+                float nbw = hasVal(j, "bw") ? clampF(j.optDouble("bw", o.bw), 1.0, 12.0, o.bw) : o.bw;
+                String nc = hasVal(j, "c") ? paletteHex(j.optString("c", o.color)) : o.color;
+                float nf = hasVal(j, "f") ? clampF(j.optDouble("f", o.f), 0.0, MAX_FILL, o.f) : o.f;
+                if (line && segLen(0f, 0f, nw, nh) < MIN_SHAPE) return OBJ_BAD;
+                if (Math.abs(nx - o.x) > 1e-4f || Math.abs(ny - o.y) > 1e-4f
+                        || Math.abs(nw - o.w) > 1e-4f || Math.abs(nh - o.h) > 1e-4f
+                        || nrev != o.rev || Math.abs(nbw - o.bw) > 1e-4f
+                        || !nc.equals(o.color) || Math.abs(nf - o.f) > 1e-4f) changed = true;
+                if (changed) {
+                    o.x = nx; o.y = ny; o.w = nw; o.h = nh; o.rev = nrev;
+                    o.bw = nbw; o.color = nc; o.f = nf;
+                    s = ++seq;
+                    pushLocked(s, objJson(s, "set", o, false, null));
+                    arrowFixForLocked(o.id);                        // attached arrows, same seq (§3.3)
+                }
+            }
+        }
+        if (!changed) return objOk("{\"ok\":true}");                    // identical geometry: no seq, no frame
+        scheduleFlush();
+        objectsToSink();
+        Log.i(TAG, "OBJ_SET id=" + id + " k=" + k + " uid=" + uid);
+        return objOk("{\"ok\":true}");
+    }
+
+    /** #v14: {"op":"add"} — rect/ellipse/line/arrow (design §4.2, §5.1); 300-object cap -> 507. */
+    private ObjResult objAdd(JSONObject j) {
+        String uid = sanitizeUid(j.optString("uid", ""));
+        if (uid.isEmpty()) return OBJ_BAD;
+        String k = j.optString("k", "");
+        if (!"rect".equals(k) && !"ellipse".equals(k) && !"line".equals(k) && !"arrow".equals(k))
+            return OBJ_BAD;
+        String cid = optCid(j);
+        Obj o = new Obj();
+        o.uid = uid;
+        o.pg = j.optInt("pg", 0);
+        o.k = k;
+        o.color = paletteHex(j.optString("c", "#111111"));
+        if ("arrow".equals(k)) {
+            o.x1 = clampCoord(j.optDouble("x1", 0.0));
+            o.y1 = clampCoord(j.optDouble("y1", 0.0));
+            o.x2 = clampCoord(j.optDouble("x2", 0.0));
+            o.y2 = clampCoord(j.optDouble("y2", 0.0));
+            o.bw = clampF(j.optDouble("w", DEF_ARROW_W), 1.0, 12.0, DEF_ARROW_W);
+            o.attachA = parseAttachEnd(j, "a");
+            o.attachB = parseAttachEnd(j, "b");
+        } else {
+            o.x = clampCoord(j.optDouble("x", 0.0));
+            o.y = clampCoord(j.optDouble("y", 0.0));
+            if ("line".equals(k)) {
+                o.w = clampF(j.optDouble("w", MIN_SHAPE), 0.0, MAX_SHAPE_SIDE, MIN_SHAPE);
+                o.h = clampF(j.optDouble("h", 0.0), 0.0, MAX_SHAPE_SIDE, 0.0);
+                o.rev = j.optInt("rev", 0) != 0 ? 1 : 0;
+            } else {
+                o.w = clampF(j.optDouble("w", MIN_SHAPE), MIN_SHAPE, MAX_SHAPE_SIDE, MIN_SHAPE);
+                o.h = clampF(j.optDouble("h", MIN_SHAPE), MIN_SHAPE, MAX_SHAPE_SIDE, MIN_SHAPE);
+            }
+            o.bw = clampF(j.optDouble("bw", DEF_BORDER), 1.0, 12.0, DEF_BORDER);
+            o.f = clampF(j.optDouble("f", DEF_FILL), 0.0, MAX_FILL, DEF_FILL);
+        }
+        long id, s;
+        synchronized (history) {
+            if (!cid.isEmpty()) {                                       // retried add: never a duplicate
+                Long prev = objCidToId.get(cid);
+                if (prev != null) {
+                    if (objById.containsKey(prev)) return objOk("{\"ok\":true,\"id\":" + prev.longValue() + "}");
+                    objCidToId.remove(cid);
+                }
+            }
+            if (objects.size() >= MAX_OBJECTS) {                        // design §4.8 / §8.5
+                Log.w(TAG, "OBJ_FULL n=" + objects.size());
+                return OBJ_FULL;
+            }
+            if ("arrow".equals(k)) {
+                if (!isAttachTargetLocked(o.attachA)) o.attachA = 0L;
+                if (!isAttachTargetLocked(o.attachB)) o.attachB = 0L;
+                float[] e = arrowEndsLocked(o);
+                o.x1 = e[0]; o.y1 = e[1]; o.x2 = e[2]; o.y2 = e[3];
+                if (segLen(o.x1, o.y1, o.x2, o.y2) < MIN_SHAPE) return OBJ_BAD;
+            } else if ("line".equals(k)) {
+                if (segLen(0f, 0f, o.w, o.h) < MIN_SHAPE) return OBJ_BAD;
+            }
+            o.id = ++strokeId;                                          // shared object counter
+            s = ++seq;
+            o.seq = s;
+            id = o.id;
+            objects.add(o);
+            objById.put(Long.valueOf(id), o);
+            if (!cid.isEmpty()) {
+                if (objCidToId.size() > 1024) objCidToId.clear();
+                objCidToId.put(cid, Long.valueOf(id));
+            }
+            pushLocked(s, objJson(s, "add", o, false, cid));
+        }
+        scheduleFlush();
+        objectsToSink();
+        Log.i(TAG, "OBJ_ADD id=" + id + " k=" + k + " uid=" + uid + " objects=" + objects.size());
+        return objOk("{\"ok\":true,\"id\":" + id + "}");
+    }
+
+    /**
+     * #v14: {"op":"z"} — optional (design §3.5): move a note/shape/arrow to the front/back of its
+     * own layer, never across a layer; strokes -> 400. An object already at the edge burns no seq.
+     */
+    private ObjResult objZ(JSONObject j) {
+        String uid = sanitizeUid(j.optString("uid", ""));
+        if (uid.isEmpty()) return OBJ_BAD;
+        long id = j.optLong("id", 0L);
+        if (id <= 0L) return OBJ_BAD;
+        String z = j.optString("z", "");
+        boolean front = "front".equals(z);
+        if (!front && !"back".equals(z)) return OBJ_BAD;
+        boolean changed = false, isNote = false;
+        long s = 0L;
+        synchronized (history) {
+            int kind = idKindLocked(id);
+            if (kind == 0) return objOk("{\"ok\":true}");
+            if (kind == 3) return OBJ_BAD;                              // strokes: no z-order in v1
+            if (kind == 1) {
+                isNote = true;
+                Note n = noteById.get(Long.valueOf(id));
+                int idx = notes.indexOf(n);
+                if (idx < 0) return objOk("{\"ok\":true}");
+                int target = front ? notes.size() - 1 : 0;
+                if (idx != target) {
+                    notes.remove(idx);
+                    notes.add(front ? notes.size() : 0, n);
+                    s = ++seq;
+                    n.seq = s;
+                    changed = true;
+                }
+            } else {
+                Obj o = objById.get(Long.valueOf(id));
+                if (o == null) return objOk("{\"ok\":true}");
+                boolean arrowLayer = "arrow".equals(o.k);
+                ArrayList<Obj> rest = new ArrayList<>(objects);
+                rest.remove(o);
+                int insertAt = rest.size();
+                if (front) {
+                    for (int i = 0; i < rest.size(); i++) {
+                        if ("arrow".equals(rest.get(i).k) == arrowLayer) insertAt = i + 1;
+                    }
+                } else {
+                    for (int i = 0; i < rest.size(); i++) {
+                        if ("arrow".equals(rest.get(i).k) == arrowLayer) { insertAt = i; break; }
+                    }
+                }
+                rest.add(insertAt, o);
+                if (!rest.equals(objects)) {
+                    objects.clear();
+                    objects.addAll(rest);
+                    s = ++seq;
+                    o.seq = s;
+                    changed = true;
+                }
+            }
+            if (changed) pushLocked(s, objZJson(s, id, front ? "front" : "back", uid));
+        }
+        if (!changed) return objOk("{\"ok\":true}");
+        scheduleFlush();
+        if (isNote) notesToSink(); else objectsToSink();
+        Log.i(TAG, "OBJ_Z id=" + id + " z=" + (front ? "front" : "back") + " uid=" + uid);
+        return objOk("{\"ok\":true}");
+    }
+
     // ---- #v12: WebSink.notesChanged() — throttled, own monitor, never the history lock ----
 
-    /** #v12: at most one WebSink.notesChanged() per 300 ms; a coalesced change is flushed by notesSinkTick(). */
+    /** #v12: at most one WebSink sink call per 300 ms; a coalesced change is flushed by notesSinkTick(). */
     private void notesToSink() {
-        boolean fire;
+        sinkToSink(true, true);            // #v14: a note change also notifies the objects mirror
+    }
+
+    /** #v14: shapes/arrows changed structurally — same 300 ms gate as notesToSink (one gate, two sinks). */
+    private void objectsToSink() {
+        sinkToSink(false, true);
+    }
+
+    /** #v14: the shared 300 ms gate (design §8.4). Never called while holding the history lock. */
+    private void sinkToSink(boolean notes, boolean objs) {
+        boolean fireNotes = false, fireObjs = false;
         synchronized (notesSinkLock) {
             long now = System.currentTimeMillis();
             if (now - notesSinkMs >= NOTES_CHANGED_MS) {
                 notesSinkMs = now;
+                fireNotes = notes || notesSinkPending;
+                fireObjs = objs || objectsSinkPending;
                 notesSinkPending = false;
-                fire = true;
+                objectsSinkPending = false;
             } else {
-                notesSinkPending = true;                   // coalesced: the 1 s sweep tick delivers it
-                fire = false;
+                if (notes) notesSinkPending = true;
+                if (objs) objectsSinkPending = true;
             }
         }
-        if (fire) fireNotesChanged();
+        if (fireNotes) fireNotesChanged();
+        if (fireObjs) fireObjectsChanged();
     }
 
-    /** #v12: called from the 1 s cursor sweeper: delivers a notesChanged() that the 300 ms gate suppressed. */
+    /** #v12: called from the 1 s cursor sweeper: delivers a sink call that the 300 ms gate suppressed. */
     private void notesSinkTick() {
-        boolean fire = false;
+        boolean fn = false, fo = false;
         synchronized (notesSinkLock) {
-            if (notesSinkPending && System.currentTimeMillis() - notesSinkMs >= NOTES_CHANGED_MS) {
+            if ((notesSinkPending || objectsSinkPending)
+                    && System.currentTimeMillis() - notesSinkMs >= NOTES_CHANGED_MS) {
                 notesSinkMs = System.currentTimeMillis();
+                fn = notesSinkPending;
+                fo = objectsSinkPending;
                 notesSinkPending = false;
-                fire = true;
+                objectsSinkPending = false;
             }
         }
-        if (fire) fireNotesChanged();
+        if (fn) fireNotesChanged();
+        if (fo) fireObjectsChanged();
     }
 
     private void fireNotesChanged() {
         WebSink ws = webSink;
         if (ws == null) return;
         try { ws.notesChanged(); } catch (Throwable t) { Log.w(TAG, "NOTE_SINK " + t); }
+    }
+
+    /** #v14: delivers WebSink.objectsChanged() (never under the history lock). */
+    private void fireObjectsChanged() {
+        WebSink ws = webSink;
+        if (ws == null) return;
+        try { ws.objectsChanged(); } catch (Throwable t) { Log.w(TAG, "OBJ_SINK " + t); }
     }
 
     // ---- #v12: note / highlighter helpers ----
@@ -1286,7 +2079,12 @@ public class BoardServer {
         }
     }
 
-    /** #25: erases strokes by id (any author); broadcasts a "del" frame. */
+    /**
+     * #25: erases objects by id (any author); broadcasts one "del" frame.
+     * #v14: scans strokes, notes and objects (design-select-move §3.4) and emits the same single
+     * frame; unknown ids are ignored, `uid` is accepted and not checked, attached arrows are left
+     * alone (a dangling attach is inert, §4.5).
+     */
     private synchronized boolean acceptDel(String body) {
         try {
             JSONArray ids = new JSONObject(body).optJSONArray("ids");
@@ -1294,6 +2092,7 @@ public class BoardServer {
             HashSet<Long> kill = new HashSet<>();
             for (int i = 0; i < ids.length(); i++) kill.add(ids.optLong(i));
             StringBuilder out = new StringBuilder();
+            boolean notesKilled = false, objsKilled = false;
             synchronized (history) {
                 for (int i = history.size() - 1; i >= 0; i--) {
                     Stroke st = history.get(i);
@@ -1304,6 +2103,31 @@ public class BoardServer {
                         out.append(st.id);
                     }
                 }
+                for (int i = notes.size() - 1; i >= 0; i--) {          // #v14: notes too
+                    Note n = notes.get(i);
+                    if (!kill.contains(Long.valueOf(n.id))) continue;
+                    notes.remove(i);
+                    noteById.remove(Long.valueOf(n.id));
+                    if (n.cid != null && !n.cid.isEmpty()) noteCidToId.remove(n.cid);
+                    if (out.length() > 0) out.append(',');
+                    out.append(n.id);
+                    notesKilled = true;
+                }
+                for (int i = objects.size() - 1; i >= 0; i--) {        // #v14: shapes + arrows too
+                    Obj o = objects.get(i);
+                    if (!kill.contains(Long.valueOf(o.id))) continue;
+                    objects.remove(i);
+                    objById.remove(Long.valueOf(o.id));
+                    if (out.length() > 0) out.append(',');
+                    out.append(o.id);
+                    objsKilled = true;
+                }
+                if (objsKilled && objCidToId.size() > 0) {
+                    Iterator<Map.Entry<String, Long>> it = objCidToId.entrySet().iterator();
+                    while (it.hasNext()) {
+                        if (kill.contains(it.next().getValue())) it.remove();
+                    }
+                }
                 if (out.length() > 0) {
                     long s = ++seq;
                     pushLocked(s, String.format(Locale.US,
@@ -1312,9 +2136,12 @@ public class BoardServer {
             }
             if (out.length() == 0) return true;
             scheduleFlush();                                    // #v13: deletions are persisted
-            Log.i(TAG, "WEB_DEL ids=" + out + " history=" + history.size());
+            Log.i(TAG, "WEB_DEL ids=" + out + " history=" + history.size() + " notes=" + notes.size()
+                    + " objects=" + objects.size());
             WebSink ws = webSink;
             if (ws != null) ws.del(kill.stream().mapToLong(Long::longValue).toArray());
+            objectsToSink();                                    // #v14: the tablet mirror refetches
+            if (notesKilled) notesToSink();                     // ... and its note layer too
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "WEB_DEL fail " + t);
@@ -1719,11 +2546,12 @@ public class BoardServer {
     private boolean flushToDisk() {
         if (boardDir == null) return true;
         String json;
-        int nStrokes, nNotes;
+        int nStrokes, nNotes, nObjs;
         synchronized (history) {
             json = serializeBoardLocked();
             nStrokes = history.size();
             nNotes = notes.size();
+            nObjs = objects.size();           // #v14
         }
         byte[] data = json.getBytes(StandardCharsets.UTF_8);
         File tmp = new File(boardDir, "board.json.tmp");
@@ -1747,7 +2575,8 @@ public class BoardServer {
                 try { tmp.delete(); } catch (Throwable ignore) { }
                 return false;
             }
-            Log.i(TAG, "SAVE_OK strokes=" + nStrokes + " notes=" + nNotes + " bytes=" + data.length);
+            Log.i(TAG, "SAVE_OK strokes=" + nStrokes + " notes=" + nNotes + " objects=" + nObjs
+                    + " bytes=" + data.length);
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "SAVE_FAIL " + t);
@@ -1814,6 +2643,15 @@ public class BoardServer {
             if (n.cid != null && n.cid.length() > 0) b.append(",\"cid\":").append(jsonStr(n.cid));
             b.append('}');
         }
+        // #v14: additive "objects" key between "notes" and "items" (design §1.4). Schema stays 1:
+        // a v13 build ignores the key, and a missing key loads as [].
+        b.append("],\"objects\":[");
+        first = true;
+        for (Obj o : objectsLayerOrderLocked()) {
+            if (!first) b.append(',');
+            first = false;
+            objEntryJson(b, o);
+        }
         b.append("],\"items\":[]}");
         return b.toString();
     }
@@ -1877,6 +2715,30 @@ public class BoardServer {
         Collections.sort(ns, new Comparator<Note>() {                  // insertion order == add seq order
             @Override public int compare(Note a, Note b) { return Long.compare(a.seq, b.seq); }
         });
+        // #v14: objects (design §1.4) — a missing "objects" key loads as []; malformed entries are
+        // dropped; more than MAX_OBJECTS keep the newest (highest seq).
+        ArrayList<Obj> os = new ArrayList<>();
+        long maxObjSeq = 0L;
+        int droppedObjs = 0;
+        JSONArray oa = root.optJSONArray("objects");
+        if (oa != null) {
+            for (int i = 0; i < oa.length(); i++) {
+                JSONObject o = oa.optJSONObject(i);
+                Obj ob = o == null ? null : parseObj(o);
+                if (ob == null) { droppedObjs++; continue; }
+                os.add(ob);
+                if (ob.id > maxId) maxId = ob.id;                      // id high-water covers objects too
+                if (ob.seq > maxObjSeq) maxObjSeq = ob.seq;
+            }
+        }
+        Collections.sort(os, new Comparator<Obj>() {
+            @Override public int compare(Obj a, Obj b) { return Long.compare(a.seq, b.seq); }
+        });
+        int overObjs = 0;
+        while (os.size() > MAX_OBJECTS) { os.remove(0); overObjs++; }
+        ArrayList<Obj> osLayer = new ArrayList<>(os.size());         // layer order: shapes then arrows
+        for (Obj o : os) if (!"arrow".equals(o.k)) osLayer.add(o);
+        for (Obj o : os) if ("arrow".equals(o.k)) osLayer.add(o);
         int overStrokes = 0;
         while (hs.size() > MAX_LOAD_STROKES) { hs.remove(0); overStrokes++; }
         int hpts = 0;
@@ -1916,8 +2778,16 @@ public class BoardServer {
                     noteCidToId.put(n.cid, Long.valueOf(n.id));
                 applied++;
             }
+            objects.clear();                       // #v14: shapes + arrows
+            objById.clear();
+            objCidToId.clear();
+            for (Obj o : osLayer) {
+                if (objById.containsKey(Long.valueOf(o.id))) { droppedObjs++; continue; }
+                objects.add(o);
+                objById.put(Long.valueOf(o.id), o);
+            }
             strokeId = Math.max(Math.max(0L, root.optLong("id", 0L)), maxId);
-            seq = Math.max(Math.max(0L, root.optLong("seq", 0L)), maxNoteSeq);
+            seq = Math.max(Math.max(0L, root.optLong("seq", 0L)), Math.max(maxNoteSeq, maxObjSeq));
             epoch = Math.max(1, root.optInt("ep", 1));
             ring.clear();                          // no ring after a restart: a new client gets the full snapshot
             cidToId.clear();
@@ -1929,9 +2799,10 @@ public class BoardServer {
         }
         int trimmed = overStrokes + (hs.size() - history.size());
         if (trimmed > 0) Log.i(TAG, "LOAD_TRIM strokes=" + trimmed);
+        if (overObjs > 0) Log.i(TAG, "LOAD_TRIM objects=" + overObjs);
         Log.i(TAG, "LOAD_OK strokes=" + history.size() + " pts=" + historyPoints + " notes=" + notes.size()
-                + " seq=" + seq + " ep=" + epoch + " id=" + strokeId
-                + " dropped=" + droppedStrokes + " notesDropped=" + droppedNotes);
+                + " objects=" + objects.size() + " seq=" + seq + " ep=" + epoch + " id=" + strokeId
+                + " dropped=" + droppedStrokes + " notesDropped=" + droppedNotes + " objectsDropped=" + droppedObjs);
         return true;
     }
 
@@ -2016,6 +2887,52 @@ public class BoardServer {
         n.text = sanitizeNoteText(o.optString("text", ""));
         n.cid = optCid(o);
         return n;
+    }
+
+    /**
+     * #v14: one object from board.json; null when the entry is malformed (dropped, never fatal).
+     * Field names are the GET /api/objects ones: shapes carry x,y,w,h (+rev for line) and c,bw,f
+     * (line: no f); arrows carry x1..y2, c, w and attach{a,b}.
+     */
+    private static Obj parseObj(JSONObject o) {
+        long id = o.optLong("id", 0L);
+        String k = o.optString("k", "");
+        if (id <= 0L) return null;
+        if (!"rect".equals(k) && !"ellipse".equals(k) && !"line".equals(k) && !"arrow".equals(k))
+            return null;
+        Obj b = new Obj();
+        b.id = id;
+        b.k = k;
+        b.uid = sanitizeUid(o.optString("uid", ""));
+        b.pg = Math.max(0, o.optInt("pg", 0));
+        b.seq = Math.max(0L, o.optLong("seq", 0L));
+        b.color = paletteHex(o.optString("c", "#111111"));
+        if ("arrow".equals(k)) {
+            b.x1 = clampCoord(o.optDouble("x1", 0.0));
+            b.y1 = clampCoord(o.optDouble("y1", 0.0));
+            b.x2 = clampCoord(o.optDouble("x2", 0.0));
+            b.y2 = clampCoord(o.optDouble("y2", 0.0));
+            b.bw = clampF(o.optDouble("w", DEF_ARROW_W), 1.0, 12.0, DEF_ARROW_W);
+            JSONObject at = o.optJSONObject("attach");
+            if (at != null) {
+                if (hasVal(at, "a")) b.attachA = Math.max(0L, at.optLong("a", 0L));
+                if (hasVal(at, "b")) b.attachB = Math.max(0L, at.optLong("b", 0L));
+            }
+        } else {
+            b.x = clampCoord(o.optDouble("x", 0.0));
+            b.y = clampCoord(o.optDouble("y", 0.0));
+            if ("line".equals(k)) {
+                b.w = clampF(o.optDouble("w", MIN_SHAPE), 0.0, MAX_SHAPE_SIDE, MIN_SHAPE);
+                b.h = clampF(o.optDouble("h", 0.0), 0.0, MAX_SHAPE_SIDE, 0.0);
+                b.rev = o.optInt("rev", 0) != 0 ? 1 : 0;
+            } else {
+                b.w = clampF(o.optDouble("w", MIN_SHAPE), MIN_SHAPE, MAX_SHAPE_SIDE, MIN_SHAPE);
+                b.h = clampF(o.optDouble("h", MIN_SHAPE), MIN_SHAPE, MAX_SHAPE_SIDE, MIN_SHAPE);
+            }
+            b.bw = clampF(o.optDouble("bw", DEF_BORDER), 1.0, 12.0, DEF_BORDER);
+            b.f = clampF(o.optDouble("f", DEF_FILL), 0.0, MAX_FILL, DEF_FILL);
+        }
+        return b;
     }
 
     /** #v13: "#RRGGBB" -> opaque ARGB, or def when the string is not a 6-digit hex colour. */

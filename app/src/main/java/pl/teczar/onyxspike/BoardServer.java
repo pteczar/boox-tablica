@@ -34,11 +34,13 @@ import org.json.JSONObject;
  *
  * #v10 hardening: HTTP/1.1 keep-alive, per-client SSE queues, seq/epoch + Last-Event-ID replay,
  * body/batch/rate/client/memory caps and an orphan-stroke sweep.
+ * #v11 cursors: POST /api/cur -> ephemeral "cur" SSE frames (no seq, no ring, no snapshot), a 2 s
+ * per-uid presence sweep that broadcasts "gone", and WebSink.cursor(name) for the tablet chip.
  */
 public class BoardServer {
     private static final String TAG = "ONYXSPIKE";
     /** Bump whenever assets/viewer.html changes: stale tabs compare it with their own VER and reload. */
-    public static final String UI_VERSION = "v10-20261220-hardening";
+    public static final String UI_VERSION = "v11-20261220-cursors";
 
     public interface HtmlSource { String html(); }
 
@@ -49,6 +51,12 @@ public class BoardServer {
         void end(long id);
         void del(long[] ids);
         void clr();
+        /**
+         * #v11: a remote cursor is active under this display name. Name only on purpose: the tablet
+         * renders a text chip, so no coordinate can ever reach the e-ink buffer. Default no-op so an
+         * older sink (tablet build) keeps compiling and simply ignores cursors.
+         */
+        default void cursor(String name) { }
     }
     private volatile WebSink webSink;
     public void setWebSink(WebSink s) { webSink = s; }
@@ -62,6 +70,7 @@ public class BoardServer {
     // ---- #v10 caps and tunables ----
     private static final int MAX_BODY = 65_536;           // /api/stroke + /api/ev body cap (413)
     private static final int MAX_DEL_BODY = 4_000_000;    // /api/del keeps the old generous cap
+    private static final int MAX_CUR_BODY = 1_024;        // /api/cur: one small cursor frame (413)
     private static final int MAX_EV_PTS = 128;            // points per /api/ev batch (400)
     private static final int RL_MAX = 30;                 // requests per second per key (429)
     private static final long RL_WINDOW_NS = 1_000_000_000L;
@@ -69,6 +78,8 @@ public class BoardServer {
     private static final int MAX_START_POINTS = 300_000;  // refuse new strokes above this (507)
     private static final int MAX_POINTS = 200_000;        // trim budget for finished history
     private static final long ORPHAN_MS = 10_000L;        // live web stroke idle timeout
+    private static final long CUR_TTL_MS = 2_000L;         // #v11: cursor presence expiry (server sweep)
+    private static final long CUR_CHIP_MS = 400L;          // #v11: min gap between WebSink.cursor calls per uid
     private static final int CLIENT_Q = 512;              // per-client SSE queue capacity
     private static final int RING_MAX = 2000;             // Last-Event-ID replay ring
     private static final int SNAP_CHUNK = 32 * 1024;      // snapshot build / flush size
@@ -97,6 +108,16 @@ public class BoardServer {
     private final List<SseClient> clients = new CopyOnWriteArrayList<>();
     private final AtomicLong dropped = new AtomicLong(0);
     private final HashMap<String, long[]> rateMap = new HashMap<>();   // key -> {windowStartNanos, count}
+
+    // ---- #v11 cursor presence: ephemeral (no seq, no ring, no snapshot); each map has its own monitor ----
+    private final HashMap<String, Long> curSeen = new HashMap<>();      // uid -> last accept ms (2 s TTL)
+    private final HashMap<String, CurChip> curChip = new HashMap<>();   // uid -> last name pushed to WebSink
+
+    /** #v11: per-uid throttle state for WebSink.cursor (push on name change or every 400 ms). */
+    private static final class CurChip {
+        String name = "";
+        long ms = 0L;
+    }
 
     /** #11: every finished stroke is kept so a viewer that joins (or reconnects) gets a snapshot. */
     private static final class Stroke {
@@ -137,6 +158,10 @@ public class BoardServer {
         Thread sweep = new Thread(this::sweepLoop, "board-sweep");
         sweep.setDaemon(true);
         sweep.start();
+        // #v11: cursor presence sweep (expires remote cursors after 2 s and broadcasts "gone")
+        Thread curSweep = new Thread(this::cursorSweepLoop, "board-cursweep");
+        curSweep.setDaemon(true);
+        curSweep.start();
         Log.i(TAG, "SERVER_UP port=" + port);
         return port;
     }
@@ -192,15 +217,19 @@ public class BoardServer {
                 }
 
                 // #24/#25: web strokes arrive as JSON POSTs (world coords); /api/del erases strokes
-                if (path.startsWith("/api/stroke") || path.startsWith("/api/del") || path.startsWith("/api/ev")) {
+                // #v11: /api/cur posts ephemeral cursor presence (never stored, never replayed)
+                if (path.startsWith("/api/stroke") || path.startsWith("/api/del")
+                        || path.startsWith("/api/ev") || path.startsWith("/api/cur")) {
                     boolean ev = path.startsWith("/api/ev");
                     boolean del = path.startsWith("/api/del");
-                    if (!del && contentLength > MAX_BODY) {          // #v10: 64 KB body cap -> 413
+                    boolean curReq = path.startsWith("/api/cur");
+                    int bodyCap = curReq ? MAX_CUR_BODY : (del ? MAX_DEL_BODY : MAX_BODY);
+                    if (!del && contentLength > bodyCap) {           // #v10: body cap -> 413 (/api/cur: 1 KB); /api/del still clamps
                         sendError(o, 413, "Payload Too Large", "too_large");
                         break;                                       // error responses are Connection: close
                     }
-                    int cap = del ? MAX_DEL_BODY : MAX_BODY;
-                    if (contentLength > cap) contentLength = cap;
+                    int cap = bodyCap;
+                    if (contentLength > cap) contentLength = cap;     // only /api/del can reach this (still clamps)
                     if (contentLength < 0) contentLength = 0;
                     char[] buf = new char[contentLength];
                     int got = 0;
@@ -211,8 +240,11 @@ public class BoardServer {
                     }
                     String payload = new String(buf, 0, got);
 
-                    // #v10: per-uid (cid when uid missing, IP when both missing) sliding-window rate limit
-                    if (!allowRate(rateKey(s, payload))) {
+                    // #v10: per-uid (cid when uid missing, IP when both missing) sliding-window rate limit.
+                    // #v11: cursors get their own bucket ("cur:") so ~14 Hz presence never eats the
+                    // stroke budget of the same uid (both would otherwise share 30 req/s -> 429 on ink).
+                    String rk = rateKey(s, payload);
+                    if (!allowRate(curReq ? "cur:" + rk : rk)) {
                         sendError(o, 429, "Too Many Requests", "rate_limited");
                         break;
                     }
@@ -221,9 +253,13 @@ public class BoardServer {
 
                     int status = 200;
                     String statusText = "OK";
-                    String ct = ev ? "application/json" : "text/plain";
+                    String ct = (ev || curReq) ? "application/json" : "text/plain";
                     String respBody;
-                    if (ev) {
+                    if (curReq) {                                    // #v11: ephemeral, dispatched first
+                        if (jo == null) { sendError(o, 400, "Bad Request", "bad_json"); break; }
+                        acceptCur(payload);                           // never takes the history lock
+                        respBody = "{\"ok\":true}";
+                    } else if (ev) {
                         if (jo == null) { sendError(o, 400, "Bad Request", "bad_json"); break; }
                         JSONArray pts = jo.optJSONArray("pts");
                         if (pts != null && pts.length() > MAX_EV_PTS) {   // #v10: max 128 points per batch
@@ -533,6 +569,99 @@ public class BoardServer {
         }
         if (sb.length() > 0) out.add(sb.toString());
         return seq;
+    }
+
+    /**
+     * #v11: ephemeral cursor presence (/api/cur). Never takes the history lock, never assigns a seq,
+     * never touches the ring, the snapshot or cidToId — a dropped cursor is invisible, a dropped
+     * stroke is divergence. Returns false when the frame carries no usable uid (silently ignored).
+     */
+    private boolean acceptCur(String body) {
+        try {
+            JSONObject j = new JSONObject(body);
+            String uid = sanitizeUid(j.optString("uid", ""));
+            if (uid.isEmpty()) return false;                       // no identity -> nothing to track
+            if (j.optInt("bye", 0) == 1) {                         // explicit leave (design 1.1): no coords needed
+                boolean had;
+                synchronized (curSeen) { had = curSeen.remove(uid) != null; }
+                synchronized (curChip) { curChip.remove(uid); }
+                if (had) broadcastEphemeral("{\"t\":\"cur\",\"uid\":\"" + uid + "\",\"gone\":1}");
+                return had;
+            }
+            String name = sanitizeName(j.optString("n", ""));
+            if (name.isEmpty()) name = "Guest";
+            String tool = "laser".equals(j.optString("tool", "")) ? "laser" : "pen";   // whitelist
+            float x = clampCoord(j.optDouble("x", 0.0));
+            float y = clampCoord(j.optDouble("y", 0.0));
+            String col = paletteHex(j.optString("c", ""));
+            long now = System.currentTimeMillis();
+            synchronized (curSeen) {
+                if (!curSeen.containsKey(uid) && curSeen.size() >= 24) {   // capped: evict the stalest uid
+                    String old = null; long oldT = Long.MAX_VALUE;
+                    for (Map.Entry<String, Long> e : curSeen.entrySet()) {
+                        if (e.getValue() < oldT) { oldT = e.getValue(); old = e.getKey(); }
+                    }
+                    if (old != null) curSeen.remove(old);
+                }
+                curSeen.put(uid, now);
+            }
+            broadcastEphemeral(String.format(Locale.US,
+                    "{\"t\":\"cur\",\"uid\":\"%s\",\"n\":\"%s\",\"c\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"tool\":\"%s\"}",
+                    uid, name, col, x, y, tool));
+            cursorToSink(uid, name, now);                          // throttled, name only (no coords)
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "CUR fail " + t);
+            return false;
+        }
+    }
+
+    /** #v11: pushes presence to the tablet (name only) on a name change or at most every 400 ms per uid. */
+    private void cursorToSink(String uid, String name, long now) {
+        boolean push;
+        synchronized (curChip) {
+            if (curChip.size() > 64) curChip.clear();
+            CurChip s = curChip.get(uid);
+            if (s == null) { s = new CurChip(); curChip.put(uid, s); }
+            push = !name.equals(s.name) || now - s.ms >= CUR_CHIP_MS;
+            if (push) { s.name = name; s.ms = now; }
+        }
+        if (!push) return;
+        WebSink ws = webSink;
+        if (ws != null) ws.cursor(name);
+    }
+
+    /** #v11: finite world coordinate clamped to [-500, 8000] (NaN/inf -> 0). */
+    private static float clampCoord(double v) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return 0f;
+        if (v < -500.0) v = -500.0;
+        if (v > 8000.0) v = 8000.0;
+        return (float) v;
+    }
+
+    /** #v11: cursor display name: [A-Za-z0-9 _-] only, max 16 chars, trimmed. */
+    private static String sanitizeName(String s) {
+        if (s == null) return "";
+        StringBuilder b = new StringBuilder(16);
+        for (int i = 0; i < s.length() && b.length() < 16; i++) {
+            char c = s.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == ' ') {
+                b.append(c);
+            }
+        }
+        return b.toString().trim();
+    }
+
+    /** #v11: strict colour whitelist (the 5 toolbar palette hexes); anything else -> #111111. */
+    private static String paletteHex(String s) {
+        String c = s == null ? "" : s.trim().toUpperCase(Locale.US);
+        if (!c.startsWith("#")) c = "#" + c;
+        switch (c) {
+            case "#111111": case "#D92B2B": case "#1B6EF3": case "#1E9E52": case "#E68A00":
+                return c;
+            default: return "#111111";
+        }
     }
 
     /**
@@ -891,5 +1020,38 @@ public class BoardServer {
         }
         WebSink ws = webSink;
         if (ws != null) for (Long id : dead) ws.end(id);
+    }
+
+    // ---- #v11: cursor sweep ----
+
+    /** Daemon thread: 1 s tick, expires cursor presence older than 2 s and broadcasts "gone". */
+    private void cursorSweepLoop() {
+        while (running) {
+            try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+            if (running) sweepCursors();
+        }
+    }
+
+    /** Drops stale uid->lastSeen entries and tells viewers once per removal (ephemeral, no seq). */
+    private void sweepCursors() {
+        long now = System.currentTimeMillis();
+        ArrayList<String> dead = null;
+        synchronized (curSeen) {
+            Iterator<Map.Entry<String, Long>> it = curSeen.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Long> e = it.next();
+                if (now - e.getValue() > CUR_TTL_MS) {
+                    it.remove();
+                    if (dead == null) dead = new ArrayList<>();
+                    dead.add(e.getKey());
+                }
+            }
+        }
+        if (dead == null) return;
+        synchronized (curChip) { for (String uid : dead) curChip.remove(uid); }   // reset chip throttle
+        for (String uid : dead) {
+            broadcastEphemeral("{\"t\":\"cur\",\"uid\":\"" + uid + "\",\"gone\":1}");   // uid already sanitized
+        }
+        Log.i(TAG, "CUR_GONE n=" + dead.size());
     }
 }

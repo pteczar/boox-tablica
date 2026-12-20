@@ -9,8 +9,9 @@
   html, body { margin: 0; height: 100%; background: #f4f4f2; font-family: system-ui, sans-serif; overflow: hidden; }
   canvas { display: block; touch-action: none; cursor: grab; }
   canvas:active { cursor: grabbing; }
+  #fx { position: fixed; inset: 0; z-index: 1; pointer-events: none; }
   #hud {
-    position: fixed; left: 12px; bottom: 12px; display: flex; gap: 10px; align-items: center;
+    position: fixed; left: 12px; bottom: 12px; z-index: 2; display: flex; gap: 10px; align-items: center;
     background: rgba(255,255,255,.92); border: 1px solid #ddd; border-radius: 999px;
     padding: 6px 14px; font-size: 13px; color: #333; user-select: none;
   }
@@ -19,7 +20,7 @@
   #hud label { display: flex; gap: 5px; align-items: center; cursor: pointer; }
   #hud button { font-size: 12px; border: 1px solid #ccc; background: #fff; border-radius: 999px; padding: 2px 10px; cursor: pointer; }
   #tools {
-    position: fixed; left: 12px; top: 12px; display: flex; gap: 6px; align-items: center;
+    position: fixed; left: 12px; top: 12px; z-index: 2; display: flex; gap: 6px; align-items: center;
     background: rgba(255,255,255,.92); border: 1px solid #ddd; border-radius: 999px;
     padding: 5px 12px; user-select: none;
   }
@@ -31,11 +32,13 @@
 </head>
 <body>
 <canvas id="board"></canvas>
+<canvas id="fx"></canvas>
 <div id="tools">
   <button id="toolPan" class="on" title="Pan / zoom">&#9995;</button>
   <button id="toolDraw" title="Draw">&#9998;</button>
   <button id="toolErase" title="Eraser (whole stroke)">&#9003;</button>
   <button id="toolUndo" title="Undo my last stroke">&#8630;</button>
+  <button id="toolLaser" title="Laser pointer">&#128309;</button>
   <span class="sw on" data-c="#111111" style="background:#111111" title="black"></span>
   <span class="sw" data-c="#d92b2b" style="background:#d92b2b" title="red"></span>
   <span class="sw" data-c="#1b6ef3" style="background:#1b6ef3" title="blue"></span>
@@ -50,7 +53,7 @@
 <script>
 (() => {
   const W = {{W}}, H = {{H}};
-  const VER = 'v10-20261220-hardening';   // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
+  const VER = 'v11-20261220-cursors';     // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
   const MAX_BATCH = 128, MAX_PTS = 2000, MIN_PX = 1.5;   // pts per upload batch, local stroke point cap, decimation threshold (css px)
   // per-browser identity (persisted; sent with the 's' batch so the server can attribute strokes to this browser)
   const uid = (() => {
@@ -58,8 +61,11 @@
     if (!u) { u = 'u' + Math.random().toString(36).slice(2, 8); try { localStorage.setItem('wb_uid', u); } catch (_) {} }
     return u;
   })();
+  const myName = 'g-' + uid.slice(-4);         // cursor display name (no input field)
   const cv = document.getElementById('board');
   const ctx = cv.getContext('2d');
+  const fx = document.getElementById('fx');
+  const fctx = fx.getContext('2d');
   const dot = document.getElementById('dot');
   const stateEl = document.getElementById('state');
   const countEl = document.getElementById('count');
@@ -78,6 +84,8 @@
     vw = window.innerWidth; vh = window.innerHeight;
     cv.width = Math.round(vw * dpr); cv.height = Math.round(vh * dpr);
     cv.style.width = vw + 'px'; cv.style.height = vh + 'px';
+    fx.width = cv.width; fx.height = cv.height;
+    fx.style.width = vw + 'px'; fx.style.height = vh + 'px';
     render();
   }
 
@@ -114,6 +122,7 @@
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, W, H);                 // the original page area
     for (const st of strokes) drawStroke(st);
+    fxDirty();                                 // re-align cursor/laser overlay with the camera
   }
 
   function zoomAt(px, py, k) {
@@ -132,6 +141,7 @@
   const toolDraw = document.getElementById('toolDraw');
   const toolErase = document.getElementById('toolErase');
   const toolUndo = document.getElementById('toolUndo');
+  const toolLaser = document.getElementById('toolLaser');
   let tool = 'pan', drawColor = '#111111';
   const localByCid = new Map();
   const myIds = [];                            // stack of server ids of strokes THIS browser created (undo)
@@ -142,11 +152,13 @@
     toolPan.classList.toggle('on', t === 'pan');
     toolDraw.classList.toggle('on', t === 'draw');
     toolErase.classList.toggle('on', t === 'erase');
-    cv.style.cursor = t === 'draw' ? 'crosshair' : (t === 'erase' ? 'pointer' : 'grab');
+    toolLaser.classList.toggle('on', t === 'laser');
+    cv.style.cursor = (t === 'draw' || t === 'laser') ? 'crosshair' : (t === 'erase' ? 'pointer' : 'grab');
   }
   toolPan.addEventListener('click', () => setTool('pan'));
   toolDraw.addEventListener('click', () => setTool('draw'));
   toolErase.addEventListener('click', () => setTool('erase'));
+  toolLaser.addEventListener('click', () => setTool('laser'));
   toolUndo.addEventListener('click', undoOwn);
   document.querySelectorAll('.sw').forEach(sw => sw.addEventListener('click', () => {
     drawColor = sw.dataset.c;
@@ -263,6 +275,79 @@
   }
   setInterval(() => { if (drawing) pump(drawing.st); }, 50);
 
+  // ---- named remote cursors + laser overlay (#fx): ephemeral, never touches strokes/seen/seq ----
+  const cursors = new Map();                   // remote uid -> {x,y,c,n,tool,ts,trail:[[x,y,t],...]}
+  const localLaser = [];                       // own laser samples [[wx, wy, t], ...]
+  let laserDown = null, fxQueued = false;
+  let lastCurT = -1e9, lastCurCx = -1e9, lastCurCy = -1e9;
+
+  // POST /api/cur is fire-and-forget (own fetch, never blocks pump())
+  function sendCur(kind, wx, wy, cx, cy, force) {
+    const min = kind === 'laser' ? 40 : 70;
+    const now = performance.now();
+    if (!force && (now - lastCurT < min || Math.hypot(cx - lastCurCx, cy - lastCurCy) < (kind === 'laser' ? 2 : 4))) return false;
+    lastCurT = now; lastCurCx = cx; lastCurCy = cy;
+    fetch('/api/cur', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ t: 'cur', x: Math.round(wx * 10) / 10, y: Math.round(wy * 10) / 10,
+        c: drawColor, n: myName, uid, tool: kind }) }).catch(() => {});
+    return true;
+  }
+  function pushLocalLaser(wx, wy) {
+    localLaser.push([wx, wy, performance.now()]);
+    if (localLaser.length > 8) localLaser.shift();
+  }
+  function pushTrail(c, x, y, t) {
+    if (!c.trail) c.trail = [];
+    c.trail.push([x, y, t]);
+    if (c.trail.length > 8) c.trail.shift();
+  }
+  function fxDirty() {
+    if (!fxQueued) { fxQueued = true; requestAnimationFrame(drawFx); }
+  }
+  function drawTrail(g, trail, color, now) {   // screen coords (css px), 600 ms fade
+    for (const [x, y, t] of trail) {
+      const u = (now - t) / 600;
+      if (u >= 1) continue;
+      g.globalAlpha = 0.9 * (1 - u);
+      g.fillStyle = color;
+      g.beginPath();
+      g.arc(x * cam.s + cam.tx, y * cam.s + cam.ty, 3 + 5 * (1 - u), 0, Math.PI * 2);
+      g.fill();
+    }
+    g.globalAlpha = 1;
+  }
+  function drawFx() {
+    fxQueued = false;
+    fctx.setTransform(1, 0, 0, 1, 0, 0);
+    fctx.clearRect(0, 0, fx.width, fx.height);
+    fctx.setTransform(dpr, 0, 0, dpr, 0, 0);   // css px == screen coords
+    const now = performance.now();
+    let live = false;
+    for (const [rid, c] of cursors) {
+      if (now - c.ts > 3500) { cursors.delete(rid); continue; }        // client-side expiry
+      const sx = c.x * cam.s + cam.tx, sy = c.y * cam.s + cam.ty;
+      if (c.tool === 'laser' && c.trail && c.trail.length) drawTrail(fctx, c.trail, c.c, now);
+      fctx.globalAlpha = 1;
+      fctx.fillStyle = c.c;
+      fctx.beginPath(); fctx.arc(sx, sy, 5, 0, Math.PI * 2); fctx.fill();
+      fctx.font = '11px system-ui'; fctx.textBaseline = 'alphabetic'; fctx.textAlign = 'left';
+      fctx.fillText(c.n, sx + 8, sy + 14);
+      live = true;
+    }
+    while (localLaser.length && now - localLaser[0][2] >= 600) localLaser.shift();
+    if (localLaser.length) {
+      drawTrail(fctx, localLaser, drawColor, now);
+      if (laserDown) {
+        const s = localLaser[localLaser.length - 1];
+        fctx.globalAlpha = 1; fctx.fillStyle = drawColor;
+        fctx.beginPath(); fctx.arc(s[0] * cam.s + cam.tx, s[1] * cam.s + cam.ty, 6, 0, Math.PI * 2); fctx.fill();
+      }
+      live = true;
+    }
+    fctx.globalAlpha = 1;
+    if (live) fxDirty();                       // keep ticking while cursors / trails exist
+  }
+
   // ---- pointer input (mouse, pen, touch): one pointer pans, two pointers pinch ----
   const ptrs = new Map();
   let pinch = null;
@@ -279,6 +364,20 @@
 
   cv.addEventListener('pointerdown', e => {
     e.preventDefault();
+    if (tool === 'laser') {
+      if (laserDown) return;
+      laserDown = { id: e.pointerId };
+      try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+      const w = toWorld(e);
+      sendCur('laser', w[0], w[1], e.clientX, e.clientY, true);
+      pushLocalLaser(w[0], w[1]);
+      fxDirty();
+      return;
+    }
+    if (ptrs.size === 0) {                     // first pointer only (never during pinch/pan)
+      const w = toWorld(e);
+      sendCur('pen', w[0], w[1], e.clientX, e.clientY, true);
+    }
     if (tool === 'erase') {
       erasing = true;
       try { cv.setPointerCapture(e.pointerId); } catch (_) {}
@@ -308,6 +407,18 @@
     pinch = ptrs.size >= 2 ? pinchState() : null;
   });
   cv.addEventListener('pointermove', e => {
+    if (tool === 'laser' && laserDown && e.pointerId === laserDown.id) {
+      const w = toWorld(e);
+      if (sendCur('laser', w[0], w[1], e.clientX, e.clientY, false)) {
+        pushLocalLaser(w[0], w[1]);
+        fxDirty();
+      }
+      return;
+    }
+    if (tool !== 'laser' && ptrs.size < 2) {   // any tool; skipped during multi-touch pinch/pan
+      const w = toWorld(e);
+      sendCur('pen', w[0], w[1], e.clientX, e.clientY, false);
+    }
     if (erasing) { eraseAt(e); return; }
     if (drawing && e.pointerId === drawing.pointerId) {
       const w = toWorld(e);
@@ -346,6 +457,7 @@
     }
   });
   function pointerEnd(e) {
+    if (laserDown && e.pointerId === laserDown.id) { laserDown = null; fxDirty(); return; }
     if (erasing) { erasing = false; return; }
     if (drawing && e.pointerId === drawing.pointerId) {
       const st = drawing.st;
@@ -396,6 +508,19 @@
     try { m = JSON.parse(e.data); } catch (_) { return; }
     if (m.t === 'ver') {
       if (m.v !== VER) { try { sessionStorage.removeItem('verReload'); } catch (_) {} location.reload(); }
+      return;
+    }
+    if (m.t === 'cur') {                           // ephemeral: never touches strokes/seen/seq
+      if (m.uid === uid) return;                   // no self cursor
+      if (m.gone) { cursors.delete(m.uid); fxDirty(); return; }
+      if (!Number.isFinite(m.x) || !Number.isFinite(m.y)) return;
+      const prev = cursors.get(m.uid);
+      const ts = performance.now();
+      const c = { x: m.x, y: m.y, c: m.c || '#111111', n: String(m.n || 'guest').slice(0, 24),
+                  tool: m.tool || 'pen', ts, trail: prev ? prev.trail : [] };
+      cursors.set(m.uid, c);
+      if (c.tool === 'laser') pushTrail(c, m.x, m.y, ts);
+      fxDirty();
       return;
     }
     if (m.t === 'start') {

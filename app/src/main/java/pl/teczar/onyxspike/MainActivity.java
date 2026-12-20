@@ -11,6 +11,7 @@ import android.graphics.Path;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -19,6 +20,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -48,6 +50,12 @@ public class MainActivity extends Activity {
     private TouchHelper touchHelper;
     private InkSurface surface;
     private TextView hud;
+    private TextView cursorChip;                         // v10: remote "<name> is drawing..." label
+    private final Runnable cursorChipHide = new Runnable() {
+        @Override public void run() {
+            if (cursorChip != null) cursorChip.setVisibility(View.GONE);
+        }
+    };
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile int moves = 0, lists = 0, totalPts = 0;
@@ -104,6 +112,24 @@ public class MainActivity extends Activity {
         qp.topMargin = 130; qp.leftMargin = 20;
         bQr.setOnClickListener(v -> showQr());
         root.addView(bQr, qp);
+
+        // v10: one non-moving presence chip ("<name> is drawing..."). Plain text only - no bitmap
+        // write, no EpdController call, no camScale: nothing here can ever move a pixel on e-ink.
+        cursorChip = new TextView(this);
+        cursorChip.setTextColor(Color.WHITE);
+        cursorChip.setTextSize(13f);
+        cursorChip.setGravity(Gravity.CENTER);
+        cursorChip.setPadding(10, 6, 10, 6);
+        GradientDrawable chipBg = new GradientDrawable();
+        chipBg.setShape(GradientDrawable.RECTANGLE);
+        chipBg.setCornerRadius(16f);
+        chipBg.setColor(0xCC202020);
+        cursorChip.setBackground(chipBg);
+        cursorChip.setVisibility(View.GONE);
+        FrameLayout.LayoutParams chipP = new FrameLayout.LayoutParams(-2, -2);
+        chipP.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        chipP.topMargin = 120;
+        root.addView(cursorChip, chipP);
 
         setContentView(root);
         ui.post(hudTick);
@@ -295,6 +321,19 @@ public class MainActivity extends Activity {
                 }
                 @Override public void clr() {
                     if (surface != null) surface.qClear();
+                }
+                // v10: remote presence only - a non-moving label, never a pixel on the e-ink buffer.
+                @Override public void cursor(String name) {
+                    if (penDownNow) return;                  // the tablet pen has priority: never steal attention mid-stroke
+                    final String who = (name == null) ? "" : name;
+                    ui.post(() -> {
+                        if (cursorChip == null) return;
+                        if (penDownNow) return;
+                        cursorChip.setText(who + " is drawing...");
+                        cursorChip.setVisibility(View.VISIBLE);
+                        ui.removeCallbacks(cursorChipHide);
+                        ui.postDelayed(cursorChipHide, 2500);
+                    });
                 }
             });
         } catch (Throwable t) {

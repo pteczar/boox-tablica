@@ -36,11 +36,15 @@ import org.json.JSONObject;
  * body/batch/rate/client/memory caps and an orphan-stroke sweep.
  * #v11 cursors: POST /api/cur -> ephemeral "cur" SSE frames (no seq, no ring, no snapshot), a 2 s
  * per-uid presence sweep that broadcasts "gone", and WebSink.cursor(name) for the tablet chip.
+ * #v12 notes + highlighter: POST /api/note (add/set/del) -> persistent "note"/"notedel" frames
+ * (seq + ep + Last-Event-ID ring + snapshot, notes emitted before strokes), 500-note cap,
+ * WebSink.notesChanged(); optional "a" (alpha) and "hl" on a stroke start, echoed on the start
+ * frame and in the snapshot so translucent highlighter strokes survive a reconnect.
  */
 public class BoardServer {
     private static final String TAG = "ONYXSPIKE";
     /** Bump whenever assets/viewer.html changes: stale tabs compare it with their own VER and reload. */
-    public static final String UI_VERSION = "v11-20261220-cursors";
+    public static final String UI_VERSION = "v12-20261220-notes";
 
     public interface HtmlSource { String html(); }
 
@@ -57,6 +61,13 @@ public class BoardServer {
          * older sink (tablet build) keeps compiling and simply ignores cursors.
          */
         default void cursor(String name) { }
+        /**
+         * #v12: sticky notes changed (add/set/del). The tablet re-renders its note layer from its own
+         * copy. Called throttled — at most once per 300 ms — from a private monitor and NEVER while
+         * the history lock is held, so a sink may do a full repaint without stalling ink. Default
+         * no-op so an older sink (tablet build) keeps compiling and simply ignores notes.
+         */
+        default void notesChanged() { }
     }
     private volatile WebSink webSink;
     public void setWebSink(WebSink s) { webSink = s; }
@@ -71,6 +82,11 @@ public class BoardServer {
     private static final int MAX_BODY = 65_536;           // /api/stroke + /api/ev body cap (413)
     private static final int MAX_DEL_BODY = 4_000_000;    // /api/del keeps the old generous cap
     private static final int MAX_CUR_BODY = 1_024;        // /api/cur: one small cursor frame (413)
+    private static final int MAX_NOTE_BODY = 4_096;       // #v12: /api/note: one note op (413)
+    private static final int MAX_NOTES = 500;             // #v12: notes per board (add refused -> 507)
+    private static final int MAX_NOTE_TEXT = 2_000;       // #v12: chars per note text (truncated, never refused)
+    private static final int MAX_NOTE_LINES = 60;         // #v12: lines per note text (truncated)
+    private static final long NOTES_CHANGED_MS = 300L;    // #v12: WebSink.notesChanged() throttle
     private static final int MAX_EV_PTS = 128;            // points per /api/ev batch (400)
     private static final int RL_MAX = 30;                 // requests per second per key (429)
     private static final long RL_WINDOW_NS = 1_000_000_000L;
@@ -125,6 +141,8 @@ public class BoardServer {
         String origin = "t";          // #24: "t" tablet, "w" web
         String uid = "";              // #v10: optional sanitized author id from the browser
         volatile long lastMs;         // #v10: last activity time (orphan sweep for live web strokes)
+        float alpha = 1f;             // #v12: highlighter opacity, clamped [0.15, 1]; 1 = plain pen
+        boolean highlighter = false;  // #v12: "hl":1 on the start frame (set, not a separate tool)
         final ArrayList<float[]> pts = new ArrayList<>();
     }
     private final List<Stroke> history = new ArrayList<>();
@@ -135,6 +153,30 @@ public class BoardServer {
     /** #28: live batched protocol — cid -> id and strokes still receiving points. */
     private final HashMap<String, Long> cidToId = new HashMap<>();
     private final HashMap<Long, Stroke> liveWeb = new HashMap<>();
+
+    /**
+     * #v12: one sticky note (design §2.1). Guarded by the history lock, like {@link #history}.
+     * {@code id} comes from the shared object counter ({@link #strokeId}) so /api/del ids are
+     * unambiguous across strokes and notes; {@code seq} is the seq of its "add" frame.
+     */
+    private static final class Note {
+        long id; long seq;
+        String uid = "";
+        int pg;
+        float x, y, w, h;
+        String color = "#111111";     // always one of the 5 palette hexes (paletteHex)
+        String text = "";             // sanitized plain text (<= 2000 chars, <= 60 lines)
+        String cid = "";              // #v12: optional client id (idempotency key), echoed on the add frame
+    }
+    /** #v12: notes in insertion order (== seq order); noteById is the id lookup. History lock guards both. */
+    private final List<Note> notes = new ArrayList<>();
+    private final HashMap<Long, Note> noteById = new HashMap<>();
+    /** #v12: note add idempotency: client cid -> note id (a retried add never duplicates a note). */
+    private final HashMap<String, Long> noteCidToId = new HashMap<>();
+    /** #v12: WebSink.notesChanged() throttle — own monitor, never taken while holding the history lock. */
+    private final Object notesSinkLock = new Object();
+    private long notesSinkMs = 0L;              // time of the last notesChanged() call
+    private boolean notesSinkPending = false;   // a change was coalesced away and still has to fire
 
     public BoardServer(int port, HtmlSource html) {
         this.port = port;
@@ -216,15 +258,28 @@ public class BoardServer {
                     return;
                 }
 
+                // #v12: read-only note list for the tablet (WebSink.notesChanged -> one refetch);
+                // checked before the POST dispatch below, which matches "/api/note" by prefix.
+                if (path.startsWith("/api/notes")) {
+                    writeResponse(o, 200, "OK", "application/json",
+                            notesJson().getBytes(StandardCharsets.UTF_8), keepAlive, "no-store");
+                    if (!keepAlive) break;
+                    continue;
+                }
+
                 // #24/#25: web strokes arrive as JSON POSTs (world coords); /api/del erases strokes
                 // #v11: /api/cur posts ephemeral cursor presence (never stored, never replayed)
+                // #v12: /api/note posts persistent sticky-note ops (add/set/del)
                 if (path.startsWith("/api/stroke") || path.startsWith("/api/del")
-                        || path.startsWith("/api/ev") || path.startsWith("/api/cur")) {
+                        || path.startsWith("/api/ev") || path.startsWith("/api/cur")
+                        || path.startsWith("/api/note")) {
                     boolean ev = path.startsWith("/api/ev");
                     boolean del = path.startsWith("/api/del");
                     boolean curReq = path.startsWith("/api/cur");
-                    int bodyCap = curReq ? MAX_CUR_BODY : (del ? MAX_DEL_BODY : MAX_BODY);
-                    if (!del && contentLength > bodyCap) {           // #v10: body cap -> 413 (/api/cur: 1 KB); /api/del still clamps
+                    boolean noteReq = path.startsWith("/api/note");
+                    int bodyCap = curReq ? MAX_CUR_BODY
+                            : (noteReq ? MAX_NOTE_BODY : (del ? MAX_DEL_BODY : MAX_BODY));
+                    if (!del && contentLength > bodyCap) {           // #v10: body cap -> 413 (/api/cur: 1 KB, /api/note: 4 KB); /api/del still clamps
                         sendError(o, 413, "Payload Too Large", "too_large");
                         break;                                       // error responses are Connection: close
                     }
@@ -253,12 +308,19 @@ public class BoardServer {
 
                     int status = 200;
                     String statusText = "OK";
-                    String ct = (ev || curReq) ? "application/json" : "text/plain";
+                    String ct = (ev || curReq || noteReq) ? "application/json" : "text/plain";
                     String respBody;
                     if (curReq) {                                    // #v11: ephemeral, dispatched first
                         if (jo == null) { sendError(o, 400, "Bad Request", "bad_json"); break; }
                         acceptCur(payload);                           // never takes the history lock
                         respBody = "{\"ok\":true}";
+                    } else if (noteReq) {                            // #v12: sticky notes, persistent
+                        if (jo == null) { sendError(o, 400, "Bad Request", "bad_json"); break; }
+                        respBody = acceptNote(payload);               // null -> note table full (507)
+                        if (respBody == null) {
+                            sendError(o, 507, "Insufficient Storage", "notes_full");
+                            break;
+                        }
                     } else if (ev) {
                         if (jo == null) { sendError(o, 400, "Bad Request", "bad_json"); break; }
                         JSONArray pts = jo.optJSONArray("pts");
@@ -456,7 +518,8 @@ public class BoardServer {
     // ---- #v10 frame builders (caller holds the history lock; they read epoch and take seq explicitly) ----
 
     private String startJson(long s, long id, float x, float y, int color, float w, int pg,
-                             String origin, String cid, String uid, boolean snap) {
+                             String origin, String cid, String uid, float alpha, boolean hl,
+                             boolean snap) {
         StringBuilder b = new StringBuilder(160);
         b.append("{\"t\":\"start\",\"seq\":").append(s)
                 .append(",\"ep\":").append(epoch)
@@ -465,6 +528,12 @@ public class BoardServer {
                         x, y, color & 0xFFFFFF, w, pg, origin == null ? "t" : origin));
         if (cid != null && !cid.isEmpty()) b.append(",\"cid\":\"").append(cid).append('"');
         b.append(",\"uid\":\"").append(uid == null ? "" : uid).append('"');
+        // #v12: translucent / highlighter strokes carry "a" (and "hl":1 + "tool":"hl" so either
+        // viewer contract — design §3.2 or the "hl" flag — can render them); pen frames unchanged
+        if (hl || alpha < 0.999f) {
+            b.append(String.format(Locale.US, ",\"a\":%.2f", alpha));
+            if (hl) b.append(",\"hl\":1,\"tool\":\"hl\"");
+        }
         if (snap) b.append(",\"sn\":1");
         b.append('}');
         return b.toString();
@@ -502,7 +571,8 @@ public class BoardServer {
             cur = st;
             trimHistoryLocked();
             s = ++seq;
-            pushLocked(s, startJson(s, strokeId, x, y, color, width, page, "t", null, "", false));
+            pushLocked(s, startJson(s, strokeId, x, y, color, width, page, "t", null, "",
+                    1f, false, false));
         }
         return strokeId;
     }
@@ -546,12 +616,24 @@ public class BoardServer {
      */
     private long buildSnapshotLocked(List<String> out, int chunkBytes) {
         StringBuilder sb = new StringBuilder(chunkBytes + 512);
+        // #v12: notes first, as op:"add" frames with "sn":1, then strokes (design §2.3). Renderers
+        // draw notes below ink either way; emitting them first keeps the frame order stable.
+        // Every snapshot frame takes a fresh seq (the caller's boundary = the last one consumed);
+        // notes keep their own creation seq in Note.seq and stay in insertion (== seq) order.
+        for (Note n : notes) {
+            long ns = ++seq;
+            sb.append("id: ").append(ns).append("\ndata: ")
+                    .append(noteJson(ns, "add", n, true, null))
+                    .append("\n\n");
+            if (sb.length() >= chunkBytes) { out.add(sb.toString()); sb.setLength(0); }
+        }
         for (Stroke st : history) {
             if (st.pts.isEmpty()) continue;
             float[] p0 = st.pts.get(0);
             long s = ++seq;
             sb.append("id: ").append(s).append("\ndata: ")
-                    .append(startJson(s, st.id, p0[0], p0[1], st.color, st.width, st.page, st.origin, null, st.uid, true))
+                    .append(startJson(s, st.id, p0[0], p0[1], st.color, st.width, st.page, st.origin, null,
+                            st.uid, st.alpha, st.highlighter, true))
                     .append("\n\n");
             if (sb.length() >= chunkBytes) { out.add(sb.toString()); sb.setLength(0); }
             for (int i = 1; i < st.pts.size(); i++) {
@@ -664,6 +746,372 @@ public class BoardServer {
         }
     }
 
+    // ---- #v12: sticky notes (design §2) ----
+
+    /**
+     * #v12: one persistent note frame (caller holds the history lock; reads epoch and takes seq
+     * explicitly). {@code op} is "add" or "set"; {@code snap} marks a snapshot frame; {@code cid}
+     * is echoed on the live add frame only (design §2.3), so the author tab can adopt its id.
+     */
+    private String noteJson(long s, String op, Note n, boolean snap, String cid) {
+        StringBuilder b = new StringBuilder(160 + n.text.length());
+        b.append("{\"t\":\"note\",\"seq\":").append(s)
+                .append(",\"ep\":").append(epoch)
+                .append(",\"op\":\"").append(op).append('"')
+                .append(",\"id\":").append(n.id)
+                .append(",\"uid\":\"").append(n.uid).append('"')       // uid is [A-Za-z0-9_-] only
+                .append(",\"pg\":").append(n.pg);
+        b.append(String.format(Locale.US, ",\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,\"c\":\"%s\",\"text\":%s",
+                n.x, n.y, n.w, n.h, n.color, jsonStr(n.text)));
+        if (cid != null && !cid.isEmpty() && !snap) b.append(",\"cid\":\"").append(cid).append('"');
+        if (snap) b.append(",\"sn\":1");
+        b.append('}');
+        return b.toString();
+    }
+
+    /**
+     * #v12: GET /api/notes body — {"notes":[{id,uid,pg,seq,x,y,w,h,c,text},..]} in seq order.
+     * The tablet refetches this once per notesChanged() call; read-only, never touches seq/ring.
+     */
+    private String notesJson() {
+        StringBuilder b = new StringBuilder(256);
+        b.append("{\"notes\":[");
+        synchronized (history) {
+            boolean first = true;
+            for (Note n : notes) {
+                if (!first) b.append(',');
+                first = false;
+                b.append("{\"id\":").append(n.id)
+                        .append(",\"uid\":\"").append(n.uid).append('"')     // uid is [A-Za-z0-9_-] only
+                        .append(",\"pg\":").append(n.pg)
+                        .append(",\"seq\":").append(n.seq);
+                b.append(String.format(Locale.US, ",\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,\"c\":\"%s\",\"text\":%s",
+                        n.x, n.y, n.w, n.h, n.color, jsonStr(n.text)));
+                b.append('}');
+            }
+        }
+        b.append("]}");
+        return b.toString();
+    }
+
+    /**
+     * #v12: sticky-note ops (/api/note, design §2.2). Persistent like ink: every add/set/del burns
+     * one seq, goes into the Last-Event-ID ring and is replayed in the snapshot (notes first):
+     *   {"op":"add","uid":..,"cid","x","y","w","h","c","text"}  -> {"ok":true,"id":N}
+     *   {"op":"set","uid":..,"id":N,"text"|"x"|"y"|"w"|"h"|"c"} -> {"ok":true}   (full "note" frame)
+     *   {"op":"del","ids":[N,..]}                               -> {"ok":true}   ("notedel" frame)
+     * "add" takes an empty text on purpose: the viewer opens the editor on a freshly created empty
+     * note and sends the text with "set". The optional "cid" makes a retried "add" idempotent (the
+     * same note is returned, never a duplicate) and is echoed on the live add frame so the author
+     * tab can adopt its id; "set" also accepts a cid instead of an id (commit before the add echo).
+     * No author check here: uid is asserted by the client and is not authentication.
+     * Returns null when the note table is full (the caller answers 507).
+     */
+    private synchronized String acceptNote(String body) {
+        try {
+            JSONObject j = new JSONObject(utf8Body(body));
+            String op = j.optString("op", "add");
+            String uid = sanitizeUid(j.optString("uid", ""));
+            if ("add".equals(op)) {
+                String text = sanitizeNoteText(j.optString("text", ""));
+                if (uid.isEmpty()) return "{\"ok\":false,\"err\":\"bad_note\"}";
+                String cid = optCid(j);
+                float x = clampCoord(j.optDouble("x", 0.0));
+                float y = clampCoord(j.optDouble("y", 0.0));
+                float w = clampF(j.optDouble("w", 240.0), 80.0, 1200.0, 240.0);   // design §2.7 geometry caps
+                float h = clampF(j.optDouble("h", 120.0), 40.0, 2000.0, 120.0);
+                String c = paletteHex(j.optString("c", "#111111"));
+                int pg = j.optInt("pg", 0);
+                long nid = 0L;
+                int count = 0;
+                boolean full = false, touched = false;
+                synchronized (history) {
+                    Note ex = null;
+                    if (!cid.isEmpty()) {                                   // retried add: never a duplicate
+                        Long prev = noteCidToId.get(cid);
+                        if (prev != null) {
+                            ex = noteById.get(prev);
+                            if (ex == null) noteCidToId.remove(cid);        // mapped note was deleted
+                        }
+                    }
+                    if (ex != null) {
+                        nid = ex.id;
+                        if (!text.isEmpty() && !text.equals(ex.text)) {     // text arrived with the retry
+                            ex.text = text;
+                            long s = ++seq;
+                            pushLocked(s, noteJson(s, "set", ex, false, null));
+                            touched = true;
+                        }
+                        count = notes.size();
+                    } else if (notes.size() >= MAX_NOTES) {                  // #v12: 500-note cap -> 507
+                        Log.w(TAG, "NOTE_FULL n=" + notes.size());
+                        full = true;
+                    } else {
+                        Note n = new Note();
+                        n.uid = uid;
+                        n.pg = pg;
+                        n.x = x; n.y = y; n.w = w; n.h = h;
+                        n.color = c;
+                        n.text = text;                                      // empty text allowed: the editor
+                        n.cid = cid;                                        // opens on an empty note, then sets
+                        n.id = ++strokeId;                                  // shared object counter (ink + notes)
+                        notes.add(n);
+                        noteById.put(Long.valueOf(n.id), n);
+                        if (!cid.isEmpty()) {
+                            if (noteCidToId.size() > 1024) noteCidToId.clear();
+                            noteCidToId.put(cid, Long.valueOf(n.id));
+                        }
+                        long s = ++seq;
+                        n.seq = s;
+                        pushLocked(s, noteJson(s, "add", n, false, cid));
+                        nid = n.id;
+                        count = notes.size();
+                        touched = true;
+                    }
+                }
+                if (full) return null;                                      // 507 notes_full
+                if (touched) notesToSink();                                 // throttled, outside the lock
+                Log.i(TAG, "NOTE_ADD id=" + nid + " uid=" + uid + " len=" + text.length() + " notes=" + count);
+                return "{\"ok\":true,\"id\":" + nid + "}";
+            }
+            if ("set".equals(op)) {
+                long id = j.optLong("id", 0L);
+                String cid = optCid(j);
+                if (id <= 0L && !cid.isEmpty()) {                           // committed before the add echo
+                    synchronized (history) {
+                        Long m = noteCidToId.get(cid);
+                        if (m != null) id = m.longValue();
+                    }
+                    if (id <= 0L) return "{\"ok\":true}";                   // the retried add carries the text
+                }
+                if (id <= 0L) return "{\"ok\":false,\"err\":\"bad_note\"}";
+                boolean hasText = hasVal(j, "text");
+                boolean hasX = hasVal(j, "x");
+                boolean hasY = hasVal(j, "y");
+                boolean hasW = hasVal(j, "w");
+                boolean hasH = hasVal(j, "h");
+                boolean hasC = hasVal(j, "c");
+                if (!hasText && !hasX && !hasY && !hasW && !hasH && !hasC)
+                    return "{\"ok\":false,\"err\":\"bad_note\"}";
+                String text = hasText ? sanitizeNoteText(j.optString("text", "")) : null;
+                float nx = clampCoord(j.optDouble("x", 0.0));
+                float ny = clampCoord(j.optDouble("y", 0.0));
+                float nw = clampF(j.optDouble("w", 240.0), 80.0, 1200.0, 240.0);
+                float nh = clampF(j.optDouble("h", 120.0), 40.0, 2000.0, 120.0);
+                String nc = hasC ? paletteHex(j.optString("c", "#111111")) : null;
+                boolean changed = false;
+                int count;
+                synchronized (history) {
+                    Note n = noteById.get(Long.valueOf(id));
+                    if (n == null) return "{\"ok\":true}";                  // unknown / deleted: silent
+                    if (hasText && !text.equals(n.text)) { n.text = text; changed = true; }
+                    if (hasX && nx != n.x) { n.x = nx; changed = true; }
+                    if (hasY && ny != n.y) { n.y = ny; changed = true; }
+                    if (hasW && nw != n.w) { n.w = nw; changed = true; }
+                    if (hasH && nh != n.h) { n.h = nh; changed = true; }
+                    if (hasC && !nc.equals(n.color)) { n.color = nc; changed = true; }
+                    count = notes.size();
+                    if (changed) {                                         // identical retry: no frame, no seq
+                        long s = ++seq;
+                        pushLocked(s, noteJson(s, "set", n, false, null));
+                    }
+                }
+                if (!changed) return "{\"ok\":true}";
+                notesToSink();
+                Log.i(TAG, "NOTE_SET id=" + id + " uid=" + uid + " notes=" + count);
+                return "{\"ok\":true}";
+            }
+            if ("del".equals(op)) {
+                JSONArray ids = j.optJSONArray("ids");
+                if (ids == null || ids.length() == 0) return "{\"ok\":false,\"err\":\"bad_note\"}";
+                HashSet<Long> kill = new HashSet<>();
+                for (int i = 0; i < ids.length(); i++) kill.add(Long.valueOf(ids.optLong(i)));
+                StringBuilder out = new StringBuilder();
+                int count;
+                synchronized (history) {
+                    for (int i = notes.size() - 1; i >= 0; i--) {
+                        Note n = notes.get(i);
+                        if (kill.contains(Long.valueOf(n.id))) {
+                            notes.remove(i);
+                            noteById.remove(Long.valueOf(n.id));
+                            if (!n.cid.isEmpty()) noteCidToId.remove(n.cid);   // a later add with this cid is new
+                            if (out.length() > 0) out.append(',');
+                            out.append(n.id);
+                        }
+                    }
+                    count = notes.size();
+                    if (out.length() > 0) {
+                        long s = ++seq;
+                        pushLocked(s, String.format(Locale.US,
+                                "{\"t\":\"notedel\",\"seq\":%d,\"ep\":%d,\"uid\":\"%s\",\"ids\":[%s]}",
+                                s, epoch, uid, out));
+                    }
+                }
+                if (out.length() == 0) return "{\"ok\":true}";              // unknown ids: ignored, no frame
+                notesToSink();
+                Log.i(TAG, "NOTE_DEL ids=" + out + " uid=" + uid + " notes=" + count);
+                return "{\"ok\":true}";
+            }
+            return "{\"ok\":false,\"err\":\"bad_note\"}";
+        } catch (Throwable t) {
+            Log.w(TAG, "NOTE fail " + t);
+            return "{\"ok\":false,\"err\":\"bad_note\"}";
+        }
+    }
+
+    /** #v12: true when the key is present and not JSON null. */
+    private static boolean hasVal(JSONObject j, String k) {
+        Object o = j.opt(k);
+        return o != null && o != JSONObject.NULL;
+    }
+
+    /** #v12: optional client id (note add idempotency key): [A-Za-z0-9_:-.] only, max 64 chars. */
+    private static String optCid(JSONObject j) {
+        String s = j.optString("cid", "");
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder b = new StringBuilder(64);
+        for (int i = 0; i < s.length() && b.length() < 64; i++) {
+            char c = s.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == ':' || c == '.') {
+                b.append(c);
+            }
+        }
+        return b.toString();
+    }
+
+    // ---- #v12: WebSink.notesChanged() — throttled, own monitor, never the history lock ----
+
+    /** #v12: at most one WebSink.notesChanged() per 300 ms; a coalesced change is flushed by notesSinkTick(). */
+    private void notesToSink() {
+        boolean fire;
+        synchronized (notesSinkLock) {
+            long now = System.currentTimeMillis();
+            if (now - notesSinkMs >= NOTES_CHANGED_MS) {
+                notesSinkMs = now;
+                notesSinkPending = false;
+                fire = true;
+            } else {
+                notesSinkPending = true;                   // coalesced: the 1 s sweep tick delivers it
+                fire = false;
+            }
+        }
+        if (fire) fireNotesChanged();
+    }
+
+    /** #v12: called from the 1 s cursor sweeper: delivers a notesChanged() that the 300 ms gate suppressed. */
+    private void notesSinkTick() {
+        boolean fire = false;
+        synchronized (notesSinkLock) {
+            if (notesSinkPending && System.currentTimeMillis() - notesSinkMs >= NOTES_CHANGED_MS) {
+                notesSinkMs = System.currentTimeMillis();
+                notesSinkPending = false;
+                fire = true;
+            }
+        }
+        if (fire) fireNotesChanged();
+    }
+
+    private void fireNotesChanged() {
+        WebSink ws = webSink;
+        if (ws == null) return;
+        try { ws.notesChanged(); } catch (Throwable t) { Log.w(TAG, "NOTE_SINK " + t); }
+    }
+
+    // ---- #v12: note / highlighter helpers ----
+
+    /**
+     * #v12: the body reader decodes bytes as ISO_8859_1 (1 char == 1 byte), so raw UTF-8 in a note
+     * (any non-ASCII letter) arrives as latin1 mojibake, two chars per letter. Re-decode when every
+     * char fits in one byte and the bytes are valid UTF-8; pure ASCII, and bodies that already hold
+     * real unicode (JSON escapes decoded by the reader), are returned untouched.
+     */
+    private static String utf8Body(String payload) {
+        boolean high = false;
+        for (int i = 0; i < payload.length(); i++) {
+            char c = payload.charAt(i);
+            if (c > 0xFF) return payload;
+            if (c >= 0x80) high = true;
+        }
+        if (!high) return payload;
+        String s = new String(payload.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8);
+        return s.indexOf((char) 0xFFFD) >= 0 ? payload : s;
+    }
+
+    /** #v12: JSON string literal for a note text (quotes, backslash and C0 controls escaped). */
+    private static String jsonStr(String s) {
+        if (s == null) return "\"\"";
+        StringBuilder b = new StringBuilder(s.length() + 16);
+        b.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': b.append("\\\""); break;
+                case '\\': b.append("\\\\"); break;
+                case '\n': b.append("\\n"); break;
+                case '\r': b.append("\\r"); break;
+                case '\t': b.append("\\t"); break;
+                default:
+                    if (c < 0x20 || c == 0x7F) b.append(String.format(Locale.US, "\\u%04x", (int) c));
+                    else b.append(c);
+            }
+        }
+        b.append('"');
+        return b.toString();
+    }
+
+    /**
+     * #v12: plain-text note body (design §2.7): C0 control chars and DEL stripped except '\n'
+     * (so "\r\n" becomes "\n"), trailing whitespace trimmed, truncated to 2000 chars and 60 lines
+     * — never rejected.
+     */
+    private static String sanitizeNoteText(String s) {
+        if (s == null) return "";
+        StringBuilder b = new StringBuilder(Math.min(s.length(), MAX_NOTE_TEXT) + 8);
+        int lines = 1;
+        for (int i = 0; i < s.length() && b.length() < MAX_NOTE_TEXT && lines <= MAX_NOTE_LINES; i++) {
+            char c = s.charAt(i);
+            if (c == '\n') {
+                if (lines >= MAX_NOTE_LINES) break;            // 60 lines max
+                lines++;
+                b.append('\n');
+            } else if (c >= 0x20 && c != 0x7F) {
+                b.append(c);                                   // '\r' and every other C0 control is dropped
+            }
+        }
+        int end = b.length();
+        while (end > 0 && b.charAt(end - 1) <= ' ') end--;     // trailing spaces / newlines trimmed
+        return b.substring(0, end);
+    }
+
+    /** #v12: finite float clamped to [lo, hi] (NaN / infinity / missing -> def). */
+    private static float clampF(double v, double lo, double hi, double def) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return (float) def;
+        if (v < lo) v = lo;
+        if (v > hi) v = hi;
+        return (float) v;
+    }
+
+    /** #v12: highlighter opacity (design §3.1): missing -> 1.0, clamped to [0.15, 1]. */
+    private static float clampAlpha(double v) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return 1f;
+        if (v < 0.15) v = 0.15;
+        if (v > 1.0) v = 1.0;
+        return (float) v;
+    }
+
+    /**
+     * #v12: highlighter flag: "hl":1 / true / "1", or the design §3.1 form "tool":"hl".
+     * Anything else (including "tool":"pen") is a plain pen stroke.
+     */
+    private static boolean optHl(JSONObject j) {
+        Object o = j.opt("hl");
+        if (o instanceof Boolean) return ((Boolean) o).booleanValue();
+        if (o instanceof Number) return ((Number) o).intValue() == 1;
+        if (o instanceof String) return "1".equals(o) || "true".equalsIgnoreCase((String) o);
+        return "hl".equals(j.optString("tool", ""));
+    }
+
     /**
      * #28: live batched stroke protocol (/api/ev). One JSON per request:
      *   {"t":"s","cid":..,"uid":..,"pg":0,"c":"#..","w":..,"pts":[[x,y],..]}   start (idempotent per cid)
@@ -685,10 +1133,13 @@ public class BoardServer {
                 if (pts == null || pts.length() < 1) return 0;
                 int color = 0xFF000000 | (int) Long.parseLong(j.optString("c", "#111111").replace("#", ""), 16);
                 float w = (float) j.optDouble("w", 3.0);
+                float alpha = clampAlpha(j.optDouble("a", 1.0));         // #v12: highlighter opacity (design §3.1)
+                boolean hl = optHl(j);                                   // #v12: "hl":1 -> highlighter stroke
                 int pg = j.optInt("pg", 0);
                 String uid = sanitizeUid(j.optString("uid", ""));
                 Stroke st = new Stroke();
                 st.color = color; st.width = w; st.page = pg; st.origin = "w"; st.uid = uid;
+                st.alpha = alpha; st.highlighter = hl;
                 float[] p0;
                 synchronized (history) {
                     if (historyPoints >= MAX_START_POINTS) {             // #v10: board memory cap -> 507
@@ -706,7 +1157,7 @@ public class BoardServer {
                     p0 = st.pts.get(0);
                     long s = ++seq;
                     pushLocked(s, startJson(s, st.id, p0[0], p0[1], color, w, pg, "w",
-                            cid.replace("\"", ""), uid, false));
+                            cid.replace("\"", ""), uid, alpha, hl, false));
                     for (int i = 1; i < st.pts.size(); i++) {
                         float[] p = st.pts.get(i);
                         long ps = ++seq;
@@ -824,8 +1275,12 @@ public class BoardServer {
             int pg = j.optInt("pg", 0);
             String cid = j.optString("cid", "");
             String uid = sanitizeUid(j.optString("uid", ""));
+            // #v12: same optional highlighter fields as /api/ev 's' (design §3.1)
+            float alpha = clampAlpha(j.optDouble("a", 1.0));
+            boolean hl = optHl(j);
             Stroke st = new Stroke();
             st.color = color; st.width = w; st.page = pg; st.origin = "w"; st.uid = uid;
+            st.alpha = alpha; st.highlighter = hl;
             float[] p0;
             synchronized (history) {
                 if (historyPoints >= MAX_START_POINTS) {           // #v10: board memory cap -> 507
@@ -845,7 +1300,7 @@ public class BoardServer {
                 p0 = st.pts.get(0);
                 long s = ++seq;
                 pushLocked(s, startJson(s, st.id, p0[0], p0[1], color, w, pg, "w",
-                        cid.isEmpty() ? null : cid.replace("\"", ""), uid, false));
+                        cid.isEmpty() ? null : cid.replace("\"", ""), uid, alpha, hl, false));
                 for (int i = 1; i < st.pts.size(); i++) {
                     float[] p = st.pts.get(i);
                     long ps = ++seq;
@@ -1028,7 +1483,10 @@ public class BoardServer {
     private void cursorSweepLoop() {
         while (running) {
             try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
-            if (running) sweepCursors();
+            if (running) {
+                sweepCursors();
+                notesSinkTick();          // #v12: flush a notesChanged() coalesced by the 300 ms gate
+            }
         }
     }
 

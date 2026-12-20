@@ -28,17 +28,26 @@
   #tools button.on { background: #222; color: #fff; }
   .sw { display: inline-block; width: 18px; height: 18px; border-radius: 50%; cursor: pointer; border: 2px solid transparent; box-sizing: border-box; }
   .sw.on { border-color: #444; }
+  #noteEdit {
+    position: fixed; display: none; z-index: 3; box-sizing: border-box; margin: 0;
+    font-family: system-ui, sans-serif; color: #111; background: #fff;
+    border: 2px solid #e68a00; border-radius: 6px; outline: none; resize: none;
+    overflow: hidden; white-space: pre-wrap; word-break: break-word;
+  }
 </style>
 </head>
 <body>
 <canvas id="board"></canvas>
 <canvas id="fx"></canvas>
+<textarea id="noteEdit" spellcheck="false" autocomplete="off"></textarea>
 <div id="tools">
   <button id="toolPan" class="on" title="Pan / zoom">&#9995;</button>
   <button id="toolDraw" title="Draw">&#9998;</button>
   <button id="toolErase" title="Eraser (whole stroke)">&#9003;</button>
   <button id="toolUndo" title="Undo my last stroke">&#8630;</button>
   <button id="toolLaser" title="Laser pointer">&#128309;</button>
+  <button id="toolNote" title="Sticky note">&#128221;</button>
+  <button id="toolHl" title="Highlighter">&#128396;</button>
   <span class="sw on" data-c="#111111" style="background:#111111" title="black"></span>
   <span class="sw" data-c="#d92b2b" style="background:#d92b2b" title="red"></span>
   <span class="sw" data-c="#1b6ef3" style="background:#1b6ef3" title="blue"></span>
@@ -53,8 +62,11 @@
 <script>
 (() => {
   const W = {{W}}, H = {{H}};
-  const VER = 'v11-20261220-cursors';     // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
+  const VER = 'v12-20261220-notes';       // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
   const MAX_BATCH = 128, MAX_PTS = 2000, MIN_PX = 1.5;   // pts per upload batch, local stroke point cap, decimation threshold (css px)
+  const NOTE_W = 220, NOTE_H = 140;                      // default sticky-note size (world units)
+  const NOTE_FONT = '14px system-ui', NOTE_PAD = 8, NOTE_LINE = 18;   // note text metrics (world units)
+  const HL_W = 14, HL_A = 0.35;                          // highlighter band width (world units) + opacity
   // per-browser identity (persisted; sent with the 's' batch so the server can attribute strokes to this browser)
   const uid = (() => {
     let u = null; try { u = localStorage.getItem('wb_uid'); } catch (_) {}
@@ -73,7 +85,8 @@
 
   let dpr = 1, vw = 0, vh = 0;
   const cam = { s: 1, tx: 0, ty: 0 };          // css px = world * s + t
-  const strokes = [];                          // {id, c, w, pts: [[wx, wy], ...]}
+  const strokes = [];                          // {id, c, w, pts: [[wx, wy], ...], hl, a, live}
+  const notes = [];                            // {id, cid, uid, pg, x, y, w, h, c, text, seq} in seq order
   const seen = new Set();
   let current = null, strokeCount = 0;
   let lastView = null;
@@ -87,6 +100,7 @@
     fx.width = cv.width; fx.height = cv.height;
     fx.style.width = vw + 'px'; fx.style.height = vh + 'px';
     render();
+    if (noteEdit) layoutNoteEditor(noteEdit.note);   // keep an open note editor glued to its note
   }
 
   function fitRect(x0, y0, x1, y1) {
@@ -102,25 +116,116 @@
     ctx.setTransform(dpr * cam.s, 0, 0, dpr * cam.s, dpr * cam.tx, dpr * cam.ty);
   }
 
+  // #v12: one continuous path per stroke, so alpha/multiply is composited once (no darkened joints)
+  function strokePath(c, st) {
+    const p = st.pts;
+    if (!p || p.length < 2) return;
+    const hl = !!st.hl;
+    c.beginPath();
+    c.moveTo(p[0][0], p[0][1]);
+    for (let i = 1; i < p.length; i++) c.lineTo(p[i][0], p[i][1]);
+    c.lineCap = hl ? 'butt' : 'round';
+    c.lineJoin = 'round';
+    c.strokeStyle = st.c || '#000';
+    c.lineWidth = Math.max(st.w || 3, hl ? 6 : 0.9 / cam.s);
+    c.globalAlpha = st.a == null ? 1 : st.a;
+    c.globalCompositeOperation = hl ? 'multiply' : 'source-over';
+    c.stroke();
+    c.globalAlpha = 1;
+    c.globalCompositeOperation = 'source-over';
+  }
+
   function drawStroke(st) {
     const p = st.pts;
     if (!p || p.length < 2) return;
+    if (st.hl && st.live) return;               // live highlighter is painted on #fx until the stroke ends
+    const hl = !!st.hl, a = st.a == null ? 1 : st.a;
+    ctx.save();
+    if (hl) { ctx.globalCompositeOperation = 'multiply'; ctx.lineCap = 'butt'; ctx.lineJoin = 'round'; }
+    if (hl || a !== 1) ctx.globalAlpha = a;
     ctx.strokeStyle = st.c || '#000';
     ctx.lineWidth = Math.max(st.w || 3, 0.9 / cam.s);   // never thinner than ~0.9 css px
     ctx.beginPath();
     ctx.moveTo(p[0][0], p[0][1]);
     for (let i = 1; i < p.length; i++) ctx.lineTo(p[i][0], p[i][1]);
     ctx.stroke();
+    ctx.restore();                              // restores alpha / composite op / cap / join
+  }
+
+  // #v12: sticky notes (world units, drawn on #board below all ink)
+  function tint(hex, a) {                       // opaque pre-blend of a palette hex over white
+    const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+    const v = m ? parseInt(m[1], 16) : 0x111111;
+    const mix = ch => Math.round(255 * (1 - a) + ch * a);
+    return 'rgb(' + mix((v >> 16) & 255) + ',' + mix((v >> 8) & 255) + ',' + mix(v & 255) + ')';
+  }
+  function roundRect(x, y, w, h, r) {           // path only: callers fill / stroke
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function noteLines(text, maxChars) {          // greedy word wrap, world-unit line strings
+    const out = [];
+    for (const para of String(text == null ? '' : text).split('\n')) {
+      let line = '';
+      for (const word of para.split(' ')) {
+        let wd = word;
+        if (line && (line.length + 1 + wd.length) > maxChars) { out.push(line); line = ''; }
+        while (wd.length > maxChars) {
+          if (line) { out.push(line); line = ''; }
+          out.push(wd.slice(0, maxChars));
+          wd = wd.slice(maxChars);
+        }
+        line = line ? line + ' ' + wd : wd;
+      }
+      out.push(line);
+    }
+    return out;
+  }
+  function noteMaxChars(w) {
+    ctx.font = NOTE_FONT; ctx.textBaseline = 'top';
+    const avg = (ctx.measureText('abcdefghijklmnopqrstuvwxyz').width / 26) || 7;
+    return Math.max(8, Math.floor((w - 2 * NOTE_PAD) / avg));
+  }
+  function drawNote(n) {
+    roundRect(n.x, n.y, n.w, n.h, 6);
+    ctx.globalAlpha = 0.25; ctx.fillStyle = n.c; ctx.fill(); ctx.globalAlpha = 1;
+    ctx.strokeStyle = n.c; ctx.lineWidth = 2; ctx.stroke();
+    const lines = noteLines(n.text, noteMaxChars(n.w));
+    const maxLines = Math.max(1, Math.floor((n.h - 2 * NOTE_PAD) / NOTE_LINE));
+    ctx.save();
+    ctx.beginPath(); ctx.rect(n.x, n.y, n.w, n.h); ctx.clip();       // text never spills out of the box
+    ctx.fillStyle = '#111'; ctx.font = NOTE_FONT; ctx.textBaseline = 'top';
+    for (let i = 0; i < Math.min(lines.length, maxLines); i++) {
+      let ln = lines[i];
+      if (i === maxLines - 1 && lines.length > maxLines) ln = ln.slice(0, -1) + '\u2026';
+      ctx.fillText(ln, n.x + NOTE_PAD, n.y + NOTE_PAD + i * NOTE_LINE);
+    }
+    ctx.restore();
+  }
+  function noteAt(wx, wy) {                     // topmost note under a world point
+    for (let i = notes.length - 1; i >= 0; i--) {
+      const n = notes[i];
+      if (wx >= n.x && wx <= n.x + n.w && wy >= n.y && wy <= n.y + n.h) return n;
+    }
+    return null;
   }
 
   function render() {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
     ctx.fillStyle = '#f4f4f2';
     ctx.fillRect(0, 0, cv.width, cv.height);
     worldTransform();
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, W, H);                 // the original page area
+    for (const n of notes) drawNote(n);       // notes sit above the page, below all ink
     for (const st of strokes) drawStroke(st);
     fxDirty();                                 // re-align cursor/laser overlay with the camera
   }
@@ -142,23 +247,36 @@
   const toolErase = document.getElementById('toolErase');
   const toolUndo = document.getElementById('toolUndo');
   const toolLaser = document.getElementById('toolLaser');
+  const toolNote = document.getElementById('toolNote');
+  const toolHl = document.getElementById('toolHl');
   let tool = 'pan', drawColor = '#111111';
   const localByCid = new Map();
   const myIds = [];                            // stack of server ids of strokes THIS browser created (undo)
   let drawing = null, erasing = false;
+  let lastClick = null;                        // last world point pressed on the board (note placement)
 
   function setTool(t) {
+    if (noteEdit) commitNoteEditor();          // switching tools closes an open note editor
     tool = t;
     toolPan.classList.toggle('on', t === 'pan');
     toolDraw.classList.toggle('on', t === 'draw');
     toolErase.classList.toggle('on', t === 'erase');
     toolLaser.classList.toggle('on', t === 'laser');
-    cv.style.cursor = (t === 'draw' || t === 'laser') ? 'crosshair' : (t === 'erase' ? 'pointer' : 'grab');
+    toolNote.classList.toggle('on', t === 'note');
+    toolHl.classList.toggle('on', t === 'hl');
+    cv.style.cursor = (t === 'draw' || t === 'laser' || t === 'hl' || t === 'note') ? 'crosshair'
+      : (t === 'erase' ? 'pointer' : 'grab');
   }
   toolPan.addEventListener('click', () => setTool('pan'));
   toolDraw.addEventListener('click', () => setTool('draw'));
   toolErase.addEventListener('click', () => setTool('erase'));
   toolLaser.addEventListener('click', () => setTool('laser'));
+  toolHl.addEventListener('click', () => setTool('hl'));
+  toolNote.addEventListener('click', () => {    // note tool: create a note right away at the last click / viewport centre
+    setTool('note');
+    const at = lastClick || [(vw / 2 - cam.tx) / cam.s, (vh / 2 - cam.ty) / cam.s];
+    newNoteAt(at[0], at[1]);
+  });
   toolUndo.addEventListener('click', undoOwn);
   document.querySelectorAll('.sw').forEach(sw => sw.addEventListener('click', () => {
     drawColor = sw.dataset.c;
@@ -169,9 +287,10 @@
     const r = cv.getBoundingClientRect();
     return [(ev.clientX - r.left - cam.tx) / cam.s, (ev.clientY - r.top - cam.ty) / cam.s];
   }
-  function sendDel(ids) {
+  function sendDel(ids, u) {
+    const body = u ? { ids, uid: u } : { ids };
     fetch('/api/del', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids }) }).catch(() => {});
+      body: JSON.stringify(body) }).catch(() => {});
   }
   function segDist(px, py, ax, ay, bx, by) {
     const dx = bx - ax, dy = by - ay;
@@ -189,8 +308,182 @@
     }
     return false;
   }
+  // ---- #v12: sticky notes — POST /api/note, positioned <textarea> editor, eraser deletes ----
+  const noteEditEl = document.getElementById('noteEdit');
+  let noteEdit = null;                         // {note, isNew} while the textarea is open
+  let noteUniq = 0, noteEditTimer = 0, editorClosedAt = -1e9;
+  const deadCids = new Set();                  // provisional notes discarded before their server id arrived
+
+  function postNote(body) {
+    body.t = 'note'; body.uid = uid;
+    return fetch('/api/note', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body) }).then(r => r.ok ? r.json() : { err: r.status }).catch(() => null);
+  }
+  function noteById(id) {
+    if (id == null) return null;
+    for (const n of notes) if (n.id === id) return n;
+    return null;
+  }
+  function adoptNote(n, id, seq) {             // server assigned the real id to our provisional note
+    if (id == null) return;
+    const other = noteById(id);                // an SSE add beat the HTTP response: keep that copy, drop the provisional
+    if (other && other !== n) {
+      if (n.dirty && other.text !== n.text) {
+        other.text = n.text; other.dirty = true;
+        postNote({ op: 'set', id, cid: n.cid, text: other.text });
+      }
+      if (noteEdit && noteEdit.note === n) noteEdit.note = other;
+      const i = notes.indexOf(n);
+      if (i >= 0) notes.splice(i, 1);
+      render();
+      return;
+    }
+    n.id = id;
+    if (seq != null) n.seq = seq;
+    if (n.dirty) {                             // text committed before the id arrived: push it now
+      n.dirty = false;
+      postNote({ op: 'set', id: n.id, cid: n.cid, text: n.text });
+    }
+  }
+  function upsertNote(m) {                     // SSE "note" frame: add (live or snapshot) / set
+    if (m.id == null) return;
+    if (m.op === 'set') {
+      const n = noteById(m.id);
+      if (!n) return;
+      n.text = m.text == null ? '' : String(m.text);
+      n.dirty = false;
+      return;
+    }
+    if (m.cid && deadCids.has(m.cid)) {        // echo of a provisional note we already discarded
+      deadCids.delete(m.cid);
+      postNote({ op: 'del', ids: [m.id] });
+      sendDel([m.id], uid);
+      return;
+    }
+    if (m.cid) {                               // echo of our provisional note -> adopt the server id
+      for (const p of notes) {
+        if (p.id == null && p.cid === m.cid) {
+          if (!p.text && m.text) p.text = String(m.text);
+          adoptNote(p, m.id, m.seq);
+          return;
+        }
+      }
+    }
+    let n = noteById(m.id);
+    if (!n) {                                  // note frames carry no cid: match an unconfirmed local note by content
+      const t = m.text == null ? '' : String(m.text);
+      n = notes.find(p => p.id == null && p.uid === m.uid && p.x === +m.x && p.y === +m.y && p.w === +m.w && p.h === +m.h
+        && String(p.c).toLowerCase() === String(m.c || '').toLowerCase() && p.text === t);
+      if (n) { adoptNote(n, m.id, m.seq); return; }
+      notes.push({ id: m.id, cid: m.cid || null, uid: m.uid, pg: m.pg || 0,
+                   x: +m.x, y: +m.y, w: +m.w, h: +m.h, c: m.c || '#111111',
+                   text: t, seq: m.seq || 0 });
+      return;
+    }
+    n.x = +m.x; n.y = +m.y; n.w = +m.w; n.h = +m.h;
+    if (m.c) n.c = m.c;
+    if (m.seq != null) n.seq = m.seq;
+    if (m.text != null) {
+      const t = String(m.text);
+      if (!n.dirty) n.text = t;
+      else if (t === n.text) n.dirty = false;
+    }
+  }
+  function discardNote(n) {                    // drop locally + on the server (provisional or persisted)
+    const i = notes.indexOf(n);
+    if (i >= 0) notes.splice(i, 1);
+    if (noteEdit && noteEdit.note === n) closeNoteEditor();
+    if (n.id == null) { if (n.cid) deadCids.add(n.cid); }
+    else { postNote({ op: 'del', ids: [n.id] }); sendDel([n.id], uid); }
+  }
+  function newNoteAt(wx, wy) {
+    const n = { id: null, cid: 'n' + uid + ':' + (++noteUniq) + ':' + Date.now().toString(36), uid, pg: 0,
+                x: Math.round(wx - NOTE_W / 2), y: Math.round(wy - NOTE_H / 2), w: NOTE_W, h: NOTE_H,
+                c: drawColor, text: '', seq: 1e9 };
+    notes.push(n);
+    render();
+    postNote({ op: 'add', cid: n.cid, pg: 0, x: n.x, y: n.y, w: n.w, h: n.h, c: n.c, text: '' }).then(res => {
+      if (!res || res.id == null) return;
+      if (notes.includes(n)) adoptNote(n, res.id, res.seq);
+      else { postNote({ op: 'del', ids: [res.id] }); sendDel([res.id], uid); }   // discarded while in flight
+    });
+    openNoteEditor(n, true);
+    return n;
+  }
+
+  function layoutNoteEditor(n) {               // same screen rect as the note it edits
+    const s = cam.s;
+    noteEditEl.style.left = (n.x * s + cam.tx) + 'px';
+    noteEditEl.style.top = (n.y * s + cam.ty) + 'px';
+    noteEditEl.style.width = (n.w * s) + 'px';
+    noteEditEl.style.height = (n.h * s) + 'px';
+    noteEditEl.style.fontSize = Math.max(6, 14 * s) + 'px';
+    noteEditEl.style.lineHeight = Math.max(8, NOTE_LINE * s) + 'px';
+    noteEditEl.style.padding = (NOTE_PAD * s) + 'px';
+    noteEditEl.style.borderColor = n.c;
+    noteEditEl.style.backgroundColor = tint(n.c, 0.25);
+  }
+  function openNoteEditor(n, isNew) {
+    if (noteEdit) { if (noteEdit.note === n) return; commitNoteEditor(); }
+    noteEdit = { note: n, isNew: !!isNew };
+    layoutNoteEditor(n);
+    noteEditEl.value = n.text || '';
+    noteEditEl.style.display = 'block';
+    clearTimeout(noteEditTimer);
+    noteEditTimer = setTimeout(() => {          // focus after the element is visible
+      if (!noteEdit || noteEdit.note !== n) return;
+      try { noteEditEl.focus(); const L = noteEditEl.value.length; noteEditEl.setSelectionRange(L, L); } catch (_) {}
+    }, 0);
+  }
+  function closeNoteEditor() {
+    noteEdit = null;
+    editorClosedAt = performance.now();
+    clearTimeout(noteEditTimer);
+    noteEditEl.style.display = 'none';
+  }
+  function commitNoteEditor() {                 // blur / Ctrl(Cmd)+Enter / tool change / wheel
+    if (!noteEdit) return;
+    const n = noteEdit.note;
+    const text = String(noteEditEl.value || '').replace(/\s+$/, '');
+    closeNoteEditor();
+    if (!text) {                                // empty: cancel a new note, delete an existing one
+      discardNote(n);
+      render();
+      return;
+    }
+    if (n.id != null && text === (n.text || '')) { render(); return; }
+    n.text = text;
+    n.dirty = true;                             // cleared when the matching set/add echo comes back
+    if (n.id != null) {
+      postNote({ op: 'set', id: n.id, cid: n.cid, text });
+    } else {                                    // echo not back yet: set by cid + retry-safe add
+      postNote({ op: 'set', cid: n.cid, text });
+      postNote({ op: 'add', cid: n.cid, pg: 0, x: n.x, y: n.y, w: n.w, h: n.h, c: n.c, text }).then(res => {
+        if (res && (res.ok === false || res.err) && n.id == null && notes.includes(n)) {   // refused (e.g. board full)
+          const i = notes.indexOf(n);
+          if (i >= 0) notes.splice(i, 1);
+          if (noteEdit && noteEdit.note === n) closeNoteEditor();
+          render();
+        }
+      });
+    }
+    render();
+  }
+  noteEditEl.addEventListener('blur', () => { commitNoteEditor(); });
+  noteEditEl.addEventListener('keydown', ev => {
+    if (!noteEdit) return;
+    if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); commitNoteEditor(); return; }
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      if (noteEdit.isNew) { discardNote(noteEdit.note); closeNoteEditor(); render(); }   // Escape cancels a fresh note
+      else commitNoteEditor();
+    }
+  });
+
   function eraseAt(ev) {
     const w = toWorld(ev);
+    const hitNote = noteAt(w[0], w[1]);          // notes are hit-tested above strokes
+    if (hitNote) { discardNote(hitNote); render(); return; }
     const tol = 10 / cam.s;
     for (let i = strokes.length - 1; i >= 0; i--) {
       const st = strokes[i];
@@ -247,7 +540,8 @@
       if (!st.q.length) return;
       const pts = st.q.splice(0, Math.min(MAX_BATCH, st.q.length));
       st.inFlight = true;
-      evPost({ t: 's', uid, cid: st.cid, pg: 0, c: st.c, w: st.w, pts: pts.map(rnd) }).then(res => {
+      evPost({ t: 's', uid, cid: st.cid, pg: 0, c: st.c, w: st.w,
+        ...(st.hl ? { hl: 1, tool: 'hl', a: st.a } : {}), pts: pts.map(rnd) }).then(res => {
         st.inFlight = false;
         if (st.uploadDead || uploadFailed(st, res)) return;
         st.started = true;
@@ -345,7 +639,27 @@
       live = true;
     }
     fctx.globalAlpha = 1;
-    if (live) fxDirty();                       // keep ticking while cursors / trails exist
+    // live highlighter strokes (own + remote) are re-stroked as one path per frame -> never accumulate
+    let hlLive = false;
+    for (const st of strokes) {
+      if (!st.live || !st.hl) continue;
+      if (st.pts.length >= 2) hlLive = true;
+    }
+    if (hlLive) {
+      let stale = false;
+      const t = now;
+      fctx.setTransform(dpr * cam.s, 0, 0, dpr * cam.s, dpr * cam.tx, dpr * cam.ty);
+      for (const st of strokes) {
+        if (!st.live || !st.hl) continue;
+        if (t - (st.t || 0) > 10000 && !(drawing && drawing.st === st)) { st.live = false; stale = true; continue; }
+        strokePath(fctx, st);
+      }
+      fctx.globalAlpha = 1; fctx.globalCompositeOperation = 'source-over';
+      fctx.setTransform(dpr, 0, 0, dpr, 0, 0);    // back to css px for the next overlay pass
+      live = true;
+      if (stale) render();                        // orphaned live stroke: fall back to #board
+    }
+    if (live) fxDirty();                       // keep ticking while cursors / trails / live hl exist
   }
 
   // ---- pointer input (mouse, pen, touch): one pointer pans, two pointers pinch ----
@@ -364,6 +678,7 @@
 
   cv.addEventListener('pointerdown', e => {
     e.preventDefault();
+    lastClick = toWorld(e);
     if (tool === 'laser') {
       if (laserDown) return;
       laserDown = { id: e.pointerId };
@@ -384,13 +699,23 @@
       eraseAt(e);
       return;
     }
-    if (tool === 'draw') {
+    if (tool === 'note') {                     // note tool: click a note -> edit it, click empty -> new note
+      if (performance.now() - editorClosedAt < 350) return;   // the click that dismissed the editor only closes it
+      const w = toWorld(e);
+      const hit = noteAt(w[0], w[1]);
+      if (hit) openNoteEditor(hit, false);
+      else newNoteAt(w[0], w[1]);
+      return;
+    }
+    if (tool === 'draw' || tool === 'hl') {
       if (drawing) return;
       const w = toWorld(e);
+      const hl = tool === 'hl';
       const st = {
         id: null,
         cid: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-        c: drawColor, w: 3 / cam.s, pts: [[w[0], w[1]]],
+        c: drawColor, w: (hl ? HL_W : 3) / cam.s, pts: [[w[0], w[1]]],
+        hl, a: hl ? HL_A : 1, live: hl, t: performance.now(),
         q: [[w[0], w[1]]], started: false, sent: 0, ended: false, endSent: false, inFlight: false, uploadDead: false
       };
       strokes.push(st);
@@ -399,6 +724,7 @@
       countEl.textContent = strokeCount + ' strokes';
       drawing = { st, pointerId: e.pointerId };
       try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+      if (hl) fxDirty();                      // live highlighter preview is painted on #fx
       pump(st);
       return;
     }
@@ -428,7 +754,9 @@
       if (Math.hypot(w[0] - last[0], w[1] - last[1]) * cam.s < MIN_PX) return; // decimate moves < 1.5 css px
       st.pts.push([w[0], w[1]]);
       st.q.push([w[0], w[1]]);
+      st.t = performance.now();
       if (st.q.length >= 12) pump(st);
+      if (st.hl) { fxDirty(); return; }           // hl preview: full path re-stroked on #fx each frame
       worldTransform();
       ctx.strokeStyle = st.c;
       ctx.lineWidth = Math.max(st.w, 0.9 / cam.s);
@@ -463,6 +791,7 @@
       const st = drawing.st;
       drawing = null;
       st.ended = true;
+      if (st.hl && st.live) { st.live = false; render(); }   // commit the highlight from #fx to #board
       pump(st);
       return;
     }
@@ -475,9 +804,17 @@
 
   cv.addEventListener('wheel', e => {
     e.preventDefault();
+    if (noteEdit) commitNoteEditor();
     zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015));
     detachIfNeeded(); render();
   }, { passive: false });
+
+  cv.addEventListener('dblclick', ev => {      // double-click a note -> edit it (any tool)
+    if (tool === 'note') return;                // the note tool already opened/created on pointerdown
+    const w = toWorld(ev);
+    const hit = noteAt(w[0], w[1]);
+    if (hit) openNoteEditor(hit, false);
+  });
 
   followEl.addEventListener('change', () => {
     if (followEl.checked && lastView) fitRect(lastView.x0, lastView.y0, lastView.x1, lastView.y1);
@@ -495,6 +832,8 @@
     window.__board.resets++;
     myIds.length = 0;                           // after a snapshot reset we no longer know which strokes are ours
     strokes.length = 0;
+    notes.length = 0;                           // snapshot re-sends every note as a "note" add frame
+    closeNoteEditor();
     seen.clear();
     byId.clear();
     current = null;
@@ -508,6 +847,17 @@
     try { m = JSON.parse(e.data); } catch (_) { return; }
     if (m.t === 'ver') {
       if (m.v !== VER) { try { sessionStorage.removeItem('verReload'); } catch (_) {} location.reload(); }
+      return;
+    }
+    if (m.t === 'note') {                          // stored note object (add/set, live or snapshot)
+      upsertNote(m);
+      render();
+      return;
+    }
+    if (m.t === 'notedel') {
+      const ids = new Set((m.ids || []).map(Number));
+      for (let i = notes.length - 1; i >= 0; i--) if (ids.has(notes[i].id)) notes.splice(i, 1);
+      render();
       return;
     }
     if (m.t === 'cur') {                           // ephemeral: never touches strokes/seen/seq
@@ -531,11 +881,14 @@
         localByCid.get(m.cid).id = m.id;             // (do NOT register in byId: echo pt frames would
         return;                                      //  retrace the stroke from its end and draw a bogus chord)
       }
-      current = { id: m.id, c: m.c, w: m.w, pts: [[m.x, m.y]] };
+      const hl = m.tool === 'hl' || m.hl === 1 || m.hl === true;
+      current = { id: m.id, c: m.c, w: m.w, pts: [[m.x, m.y]],
+                  hl, a: m.a == null ? 1 : m.a, live: hl, t: performance.now() };
       strokes.push(current);
       byId.set(m.id, current);
       strokeCount++;
       countEl.textContent = strokeCount + ' strokes';
+      if (hl) fxDirty();                      // live remote highlight is painted on #fx
     } else if (m.t === 'pt') {
       const st = byId.get(m.id);
       if (!st) return;
@@ -543,6 +896,8 @@
       const last = p[p.length - 1];
       if (Math.abs(m.x - last[0]) < 0.3 && Math.abs(m.y - last[1]) < 0.3) return;
       p.push([m.x, m.y]);
+      st.t = performance.now();
+      if (st.hl) { fxDirty(); return; }       // hl: never stroke segments (joints) — redraw the path on #fx
       worldTransform();                       // incremental segment (no full redraw)
       ctx.strokeStyle = st.c || '#000';
       ctx.lineWidth = Math.max(st.w || 3, 0.9 / cam.s);
@@ -551,6 +906,8 @@
       ctx.lineTo(m.x, m.y);
       ctx.stroke();
     } else if (m.t === 'end') {
+      const st = byId.get(m.id);
+      if (st && st.hl && st.live) { st.live = false; render(); }
       byId.delete(m.id);
       if (current && m.id === current.id) current = null;
     } else if (m.t === 'del') {
@@ -558,6 +915,12 @@
       for (let i = strokes.length - 1; i >= 0; i--) {
         const st = strokes[i];
         if (ids.has(st.id)) { strokes.splice(i, 1); byId.delete(st.id); seen.delete(st.id); }
+      }
+      for (let i = notes.length - 1; i >= 0; i--) {
+        if (ids.has(notes[i].id)) {
+          if (noteEdit && noteEdit.note === notes[i]) closeNoteEditor();
+          notes.splice(i, 1);
+        }
       }
       strokeCount = strokes.length;
       countEl.textContent = strokeCount + ' strokes';

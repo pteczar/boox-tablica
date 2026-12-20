@@ -9,12 +9,18 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Point;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Layout;
+import android.text.StaticLayout;
+import android.text.TextPaint;
+import android.text.TextUtils;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -36,8 +42,17 @@ import com.onyx.android.sdk.pen.RawInputCallback;
 import com.onyx.android.sdk.pen.TouchHelper;
 import com.onyx.android.sdk.pen.data.TouchPointList;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * v8: SurfaceView + FEATURE_APP_PEN_TOUCH_RENDER + render=true (konfiguracja, ktora na 4.2.1
@@ -249,6 +264,7 @@ public class MainActivity extends Activity {
     private PenReader penReader;
     private BoardServer board;
     private int boardPort = 0;
+    private volatile long lastNotesReqMs = 0;   // v10: WebSink.notesChanged() throttle (at most one refetch per 300 ms)
 
     /** #11: dialog with a QR code pointing at the viewer page. */
     private void showQr() {
@@ -335,7 +351,16 @@ public class MainActivity extends Activity {
                         ui.postDelayed(cursorChipHide, 2500);
                     });
                 }
+                // v10: sticky notes changed on the board. Throttled to one refetch per 300 ms; the
+                // refetch itself runs on the render thread's background fetch (never here).
+                @Override public void notesChanged() {
+                    long now = System.currentTimeMillis();
+                    if (now - lastNotesReqMs < 300) return;
+                    lastNotesReqMs = now;
+                    ui.post(() -> { if (surface != null) surface.requestNotesRefresh(); });
+                }
             });
+            if (surface != null) surface.requestNotesRefresh();     // v10: pick up notes already on the board
         } catch (Throwable t) {
             Log.w(TAG, "BOARD_FAIL " + t);
         }
@@ -635,6 +660,16 @@ public class MainActivity extends Activity {
         float w = 3f;
         int color = Color.BLACK;
         long id = 0;                 // #25: server id (needed for deletions from the browser)
+        float alpha = 1f;            // v10: opacity (1 = plain ink); highlighter strokes carry < 1
+        boolean hl = false;          // v10: highlighter intent - multiplied, butt caps (default false = pen)
+    }
+
+    /** v10: read-only tablet mirror of a sticky note. Geometry is in world coords. */
+    static class Note {
+        long id;
+        float x, y, w, h;
+        int color;
+        String text;
     }
 
     class InkSurface extends SurfaceView implements SurfaceHolder.Callback {
@@ -644,6 +679,12 @@ public class MainActivity extends Activity {
         float camX = 0f, camY = 0f, camScale = 1f;
         final java.util.ArrayList<WStroke> strokes = new java.util.ArrayList<>();
         private WStroke curW;
+
+        // ---- v10: sticky notes. Fetched off the render loop, read only by repaintWorld. ----
+        private volatile List<Note> notes = Collections.emptyList();   // last successful /api/notes result
+        private volatile boolean notesDirty = false;                   // requestNotesRefresh() -> render loop
+        private volatile boolean notesFetching = false;                // single-flight guard for the refetch
+        private volatile boolean notesRepaintPending = false;          // deferred while the stylus is down
 
         float wx(float sx) { return (sx - camX) / camScale; }
         float wy(float sy) { return (sy - camY) / camScale; }
@@ -924,6 +965,11 @@ public class MainActivity extends Activity {
                 while (renderRun) {
                     try { Thread.sleep(PUSH ? 16 : 12); } catch (InterruptedException e) { break; }
                     drainRemote();
+                    if (notesDirty) { notesDirty = false; renderNotesAndRepaint(); }        // v10: sticky notes
+                    if (notesRepaintPending && !penDownNow) {                              // deferred while writing
+                        notesRepaintPending = false;
+                        repaintWorld();
+                    }
                     if (PUSH) pushDirty();
                     else if (!dirtyNow.isEmpty()) postPartial();
                 }
@@ -1000,15 +1046,13 @@ public class MainActivity extends Activity {
             if (buffer == null) return;
             Canvas c = new Canvas(buffer);
             c.drawColor(Color.WHITE);
+            // v10 z-order: documents (reserved hook, none yet) < sticky notes < ink
+            drawNotes(c);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeCap(Paint.Cap.ROUND);
-            p.setStrokeJoin(Paint.Join.ROUND);
             synchronized (strokes) {
                 for (WStroke s : strokes) {
                     if (s.pts.size() < 2) continue;
-                    p.setColor(s.color);
-                    p.setStrokeWidth(Math.max(0.6f, s.w * camScale));
+                    applyStrokeStyle(p, s);          // v10: alpha / highlighter; plain pen is unchanged
                     Path path = new Path();
                     float[] f = s.pts.get(0);
                     path.moveTo(f[0] * camScale + camX, f[1] * camScale + camY);
@@ -1019,9 +1063,172 @@ public class MainActivity extends Activity {
                     c.drawPath(path, p);
                 }
             }
+            p.setXfermode(null);
             renderAll();
             synchronized (dirtyNow) { dirtyNow.set(0, 0, buffer.getWidth(), buffer.getHeight()); }
             notifyView();
+        }
+
+        // ---------------- v10: sticky notes (documents < notes < ink) ----------------
+
+        /** Raised on the UI thread by WebSink.notesChanged(); the render loop does the refetch. */
+        void requestNotesRefresh() { notesDirty = true; }
+
+        /**
+         * Render loop: one background GET /api/notes -> volatile notes -> repaintWorld().
+         * A failed fetch leaves the previous notes on screen untouched.
+         */
+        void renderNotesAndRepaint() {
+            if (notesFetching) { notesDirty = true; return; }        // a refetch is already in flight
+            notesFetching = true;
+            Thread t = new Thread(() -> {
+                List<Note> got = null;
+                try { got = fetchNotes(); }
+                catch (Throwable e) { Log.w(TAG, "NOTES_FETCH fail " + e); }
+                finally { notesFetching = false; }
+                if (got == null) return;                            // keep the previous notes
+                notes = got;                                        // volatile publish (read by repaintWorld)
+                Log.i(TAG, "NOTES n=" + got.size());
+                repaintNotes();
+            }, "NotesFetch");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        /** GET http://127.0.0.1:&lt;boardPort&gt;/api/notes -> {"notes":[{id,x,y,w,h,c,text}]} */
+        private List<Note> fetchNotes() {
+            int port = boardPort;
+            if (port <= 0) return null;
+            HttpURLConnection conn = null;
+            InputStream in = null;
+            try {
+                conn = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/api/notes").openConnection();
+                conn.setConnectTimeout(1500);
+                conn.setReadTimeout(1500);
+                conn.setUseCaches(false);
+                conn.setRequestMethod("GET");
+                int code = conn.getResponseCode();
+                if (code != 200) { Log.w(TAG, "NOTES_HTTP " + code); return null; }
+                in = conn.getInputStream();
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                JSONObject root = new JSONObject(bos.toString("UTF-8"));
+                JSONArray arr = root.optJSONArray("notes");
+                if (arr == null) return null;
+                List<Note> out = new ArrayList<>(arr.length());
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Note nt = new Note();
+                    nt.id = o.optLong("id", 0L);
+                    nt.x = (float) o.optDouble("x", 0d);
+                    nt.y = (float) o.optDouble("y", 0d);
+                    nt.w = (float) o.optDouble("w", 240d);
+                    nt.h = (float) o.optDouble("h", 120d);
+                    nt.color = parseHexColor(o.optString("c", "#111111"), 0xFF111111);
+                    String txt = o.optString("text", "");
+                    nt.text = (txt == null) ? "" : txt;
+                    out.add(nt);
+                }
+                return out;
+            } catch (Throwable t) {
+                Log.w(TAG, "NOTES_FETCH fail " + t);       // keep the previous notes on screen
+                return null;
+            } finally {
+                try { if (in != null) in.close(); } catch (Throwable ignore) {}
+                if (conn != null) try { conn.disconnect(); } catch (Throwable ignore) {}
+            }
+        }
+
+        /** Repaint with the fresh notes — never mid-stroke (the render loop retries after pen up). */
+        private void repaintNotes() {
+            if (penDownNow) { notesRepaintPending = true; return; }
+            repaintWorld();
+            pushDirty();
+        }
+
+        /** Notes sit above the white page and below every stroke; wrapped text via StaticLayout. */
+        private void drawNotes(Canvas c) {
+            if (c == null || buffer == null) return;
+            List<Note> cur = notes;                                 // one volatile read
+            if (cur == null || cur.isEmpty()) return;
+            int bw = buffer.getWidth(), bh = buffer.getHeight();
+            Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+            bg.setStyle(Paint.Style.FILL);
+            Paint bd = new Paint(Paint.ANTI_ALIAS_FLAG);
+            bd.setStyle(Paint.Style.STROKE);
+            TextPaint tp = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+            tp.setColor(0xFF111111);
+            float s = camScale;
+            for (Note n : cur) {
+                if (n == null) continue;
+                float l = n.x * s + camX, t = n.y * s + camY;
+                float r = (n.x + n.w) * s + camX, b = (n.y + n.h) * s + camY;
+                if (r < 0f || b < 0f || l > bw || t > bh) continue;          // fully off-screen
+                float rad = 6f * s;
+                bg.setColor(hlTint(n.color, 0.16f));                         // 16 % palette tint fill
+                c.drawRoundRect(l, t, r, b, rad, rad, bg);
+                bd.setColor(n.color);
+                bd.setStrokeWidth(Math.max(1f, 2f * s));                     // 2 world units border
+                c.drawRoundRect(l, t, r, b, rad, rad, bd);
+                String text = (n.text == null) ? "" : n.text;
+                if (text.length() == 0 || n.w <= 20f || n.h <= 20f) continue;
+                tp.setTextSize(16f * s);                                     // 16 world units, like the viewer
+                int tw = Math.max(1, (int) ((n.w - 20f) * s));
+                int maxLines = Math.max(1, (int) ((n.h - 20f) / 20f));
+                StaticLayout sl = StaticLayout.Builder.obtain(text, 0, text.length(), tp, tw)
+                        .setIncludePad(false)
+                        .setLineSpacing(3f * s, 1f)
+                        .setMaxLines(maxLines)
+                        .setEllipsize(TextUtils.TruncateAt.END)
+                        .build();
+                c.save();
+                c.clipRect(l + 10f * s, t + 10f * s, r - 10f * s, b - 10f * s);   // 10-unit pad, overflow clipped
+                c.translate(l + 10f * s, t + 10f * s);
+                sl.draw(c);
+                c.restore();
+            }
+        }
+
+        /** v10: opaque pre-blend of a palette colour over white — hlTint(c,0.35) / hlTint(c,0.16). */
+        private int hlTint(int color, float a) {
+            if (a <= 0f) return 0xFFFFFFFF;
+            if (a >= 1f) return 0xFF000000 | (color & 0x00FFFFFF);
+            float k = 1f - a;
+            int rr = Math.round(255f * k + ((color >> 16) & 0xFF) * a);
+            int gg = Math.round(255f * k + ((color >> 8) & 0xFF) * a);
+            int bb = Math.round(255f * k + (color & 0xFF) * a);
+            return 0xFF000000 | (rr << 16) | (gg << 8) | bb;
+        }
+
+        private int parseHexColor(String hex, int fallback) {
+            if (hex == null) return fallback;
+            try { return Color.parseColor(hex.trim()); } catch (Throwable t) { return fallback; }
+        }
+
+        /**
+         * v10: per-stroke paint. Defaults (alpha 1f, hl false) paint plain pen ink exactly as before;
+         * a highlighter stroke gets an opaque pre-blend multiplied over what is already drawn, with
+         * butt caps so consecutive segments share an edge instead of stacking a disc at each joint.
+         */
+        private void applyStrokeStyle(Paint p, WStroke s) {
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeJoin(Paint.Join.ROUND);
+            p.setStrokeWidth(Math.max(0.6f, s.w * camScale));
+            float a = Math.max(0f, Math.min(1f, s.alpha));
+            if (s.hl) {
+                p.setXfermode(multiplyXfer);
+                p.setColor(hlTint(s.color, a));
+                p.setStrokeCap(Paint.Cap.BUTT);
+                p.setAlpha(255);
+            } else {
+                p.setXfermode(null);
+                p.setColor(s.color);
+                p.setStrokeCap(Paint.Cap.ROUND);
+                p.setAlpha(Math.round(255f * a));
+            }
         }
 
         /** World rectangle currently visible on the tablet -> viewers (follow presenter). */
@@ -1097,6 +1304,7 @@ public class MainActivity extends Activity {
         // ---- #24: strokes drawn in a browser (received over our own /stream) ----
         private final java.util.HashMap<Long, WStroke> remote = new java.util.HashMap<>();
         private final Paint remotePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final PorterDuffXfermode multiplyXfer = new PorterDuffXfermode(PorterDuff.Mode.MULTIPLY);   // v10: hl strokes
 
         private final Rect remoteBox = new Rect();
 
@@ -1106,6 +1314,8 @@ public class MainActivity extends Activity {
         void remoteStart(long id, float x, float y, int color, float w) {
             WStroke s = new WStroke();
             s.id = id; s.w = w; s.color = color;
+            // v10: s.alpha / s.hl keep their defaults (1f / false) here - WebSink.start(id,x,y,color,w)
+            // carries no tool/alpha yet, so a remote highlighter stroke is drawn as plain pen ink.
             s.pts.add(new float[]{x, y});
             synchronized (remoteBox) {
                 float sx = x * camScale + camX, sy = y * camScale + camY;
@@ -1127,10 +1337,7 @@ public class MainActivity extends Activity {
             }
             float x1 = lx * camScale + camX, y1 = ly * camScale + camY;
             float x2 = x * camScale + camX, y2 = y * camScale + camY;
-            remotePaint.setStyle(Paint.Style.STROKE);
-            remotePaint.setStrokeCap(Paint.Cap.ROUND);
-            remotePaint.setColor(s.color);
-            remotePaint.setStrokeWidth(Math.max(0.6f, s.w * camScale));
+            applyStrokeStyle(remotePaint, s);          // v10: pen unchanged; hl -> multiply + butt cap
             Canvas c = new Canvas(buffer);
             c.drawLine(x1, y1, x2, y2, remotePaint);
             synchronized (dirtyNow) {

@@ -140,6 +140,7 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         super.onPause();
         closeSession("pause");
+        if (boardClient != null) { boardClient.stop(); boardClient = null; }
         if (board != null) { board.stop(); board = null; }
         if (penReader != null) { penReader.shutdown(); penReader = null; }
         try { EpdController.setDisplayScheme(EpdController.SCHEME_NORMAL); } catch (Throwable ignore) {}
@@ -222,6 +223,7 @@ public class MainActivity extends Activity {
     };
     private PenReader penReader;
     private BoardServer board;
+    private BoardClient boardClient;
     private int boardPort = 0;
 
     /** #11: dialog with a QR code pointing at the viewer page. */
@@ -280,6 +282,21 @@ public class MainActivity extends Activity {
             boardPort = p;
             Log.i(TAG, "BOARD_URL http://" + localIp() + ":" + p + "/");
             if (surface != null) surface.notifyView();            // #16: widzowie startuja z widokiem tabletu
+            boardClient = new BoardClient("t", new BoardClient.Listener() {   // #24: kreski z przegladarek
+                @Override public void onStart(long id, float x, float y, int color, float w) {
+                    if (surface != null) surface.remoteStart(id, x, y, color, w);
+                }
+                @Override public void onPoint(long id, float x, float y) {
+                    if (surface != null) surface.remotePoint(id, x, y);
+                }
+                @Override public void onEnd(long id) {
+                    if (surface != null) surface.remoteEnd(id);
+                }
+                @Override public void onClear() {
+                    if (surface != null) surface.remoteClear();
+                }
+            });
+            boardClient.start(p);
         } catch (Throwable t) {
             Log.w(TAG, "BOARD_FAIL " + t);
         }
@@ -988,6 +1005,54 @@ public class MainActivity extends Activity {
             repaintWorld();
             pushDirty();
             Log.i(TAG, "GESTURE end cam=" + camX + "," + camY + " s=" + camScale);
+        }
+
+        // ---- #24: strokes drawn in a browser (received over our own /stream) ----
+        private final java.util.HashMap<Long, WStroke> remote = new java.util.HashMap<>();
+        private final Paint remotePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        void remoteStart(long id, float x, float y, int color, float w) {
+            WStroke s = new WStroke();
+            s.w = w; s.color = color;
+            s.pts.add(new float[]{x, y});
+            synchronized (strokes) { strokes.add(s); }
+            synchronized (remote) { remote.put(id, s); }
+        }
+
+        void remotePoint(long id, float x, float y) {
+            WStroke s;
+            synchronized (remote) { s = remote.get(id); }
+            if (s == null || buffer == null) return;
+            float lx, ly;
+            synchronized (s.pts) {
+                float[] last = s.pts.get(s.pts.size() - 1);
+                lx = last[0]; ly = last[1];
+                s.pts.add(new float[]{x, y});
+            }
+            float x1 = lx * camScale + camX, y1 = ly * camScale + camY;
+            float x2 = x * camScale + camX, y2 = y * camScale + camY;
+            remotePaint.setStyle(Paint.Style.STROKE);
+            remotePaint.setStrokeCap(Paint.Cap.ROUND);
+            remotePaint.setColor(s.color);
+            remotePaint.setStrokeWidth(Math.max(0.6f, s.w * camScale));
+            Canvas c = new Canvas(buffer);
+            c.drawLine(x1, y1, x2, y2, remotePaint);
+            synchronized (dirtyNow) {
+                dirtyNow.union((int) Math.min(x1, x2) - 8, (int) Math.min(y1, y2) - 8,
+                               (int) Math.max(x1, x2) + 8, (int) Math.max(y1, y2) + 8);
+            }
+        }
+
+        void remoteEnd(long id) {
+            synchronized (remote) { remote.remove(id); }
+            renderAll();          // also refresh the normal framebuffer (screencap / surface path)
+        }
+
+        void remoteClear() {
+            synchronized (strokes) { strokes.clear(); }
+            synchronized (remote) { remote.clear(); }
+            repaintWorld();
+            pushDirty();
         }
 
         /** Test hook: sets the camera without fingers (used by `--ez zoomtest true`). */

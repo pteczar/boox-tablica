@@ -18,10 +18,28 @@
   #dot.on { background: #2a2; }
   #hud label { display: flex; gap: 5px; align-items: center; cursor: pointer; }
   #hud button { font-size: 12px; border: 1px solid #ccc; background: #fff; border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+  #tools {
+    position: fixed; left: 12px; top: 12px; display: flex; gap: 6px; align-items: center;
+    background: rgba(255,255,255,.92); border: 1px solid #ddd; border-radius: 999px;
+    padding: 5px 12px; user-select: none;
+  }
+  #tools button { border: 1px solid #ccc; background: #fff; border-radius: 999px; width: 34px; height: 28px; cursor: pointer; font-size: 15px; }
+  #tools button.on { background: #222; color: #fff; }
+  .sw { display: inline-block; width: 18px; height: 18px; border-radius: 50%; cursor: pointer; border: 2px solid transparent; box-sizing: border-box; }
+  .sw.on { border-color: #444; }
 </style>
 </head>
 <body>
 <canvas id="board"></canvas>
+<div id="tools">
+  <button id="toolPan" class="on" title="Pan / zoom">&#9995;</button>
+  <button id="toolDraw" title="Draw">&#9998;</button>
+  <span class="sw on" data-c="#000000" style="background:#000" title="black"></span>
+  <span class="sw" data-c="#d32f2f" style="background:#d32f2f" title="red"></span>
+  <span class="sw" data-c="#1565c0" style="background:#1565c0" title="blue"></span>
+  <span class="sw" data-c="#2e7d32" style="background:#2e7d32" title="green"></span>
+  <span class="sw" data-c="#f9a825" style="background:#f9a825" title="yellow"></span>
+</div>
 <div id="hud">
   <span id="dot"></span><span id="state">connecting…</span><span id="count">0 strokes</span>
   <label><input type="checkbox" id="follow" checked> follow</label>
@@ -99,6 +117,39 @@
     if (followEl.checked) followEl.checked = false;
   }
 
+  // ---- #24: drawing tools (strokes are sent to /api/stroke in world coords) ----
+  const toolPan = document.getElementById('toolPan');
+  const toolDraw = document.getElementById('toolDraw');
+  let tool = 'pan', drawColor = '#000000';
+  const localByCid = new Map();
+  let drawing = null;
+
+  function setTool(t) {
+    tool = t;
+    toolPan.classList.toggle('on', t === 'pan');
+    toolDraw.classList.toggle('on', t === 'draw');
+    cv.style.cursor = t === 'draw' ? 'crosshair' : 'grab';
+  }
+  toolPan.addEventListener('click', () => setTool('pan'));
+  toolDraw.addEventListener('click', () => setTool('draw'));
+  document.querySelectorAll('.sw').forEach(sw => sw.addEventListener('click', () => {
+    drawColor = sw.dataset.c;
+    document.querySelectorAll('.sw').forEach(x => x.classList.toggle('on', x === sw));
+  }));
+
+  function toWorld(ev) {
+    const r = cv.getBoundingClientRect();
+    return [(ev.clientX - r.left - cam.tx) / cam.s, (ev.clientY - r.top - cam.ty) / cam.s];
+  }
+  function sendStroke(st) {
+    const body = JSON.stringify({
+      c: st.c, w: st.w, pg: 0, cid: st.cid,
+      pts: st.pts.map(p => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10])
+    });
+    fetch('/api/stroke', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
+      .catch(() => {});
+  }
+
   // ---- pointer input (mouse, pen, touch): one pointer pans, two pointers pinch ----
   const ptrs = new Map();
   let pinch = null;
@@ -115,11 +166,42 @@
 
   cv.addEventListener('pointerdown', e => {
     e.preventDefault();
+    if (tool === 'draw') {
+      if (drawing) return;
+      const w = toWorld(e);
+      const st = {
+        id: null,
+        cid: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        c: drawColor, w: 3 / cam.s, pts: [[w[0], w[1]]]
+      };
+      strokes.push(st);
+      localByCid.set(st.cid, st);
+      strokeCount++;
+      countEl.textContent = strokeCount + ' strokes';
+      drawing = { st, pointerId: e.pointerId };
+      try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+      return;
+    }
     try { cv.setPointerCapture(e.pointerId); } catch (_) {}
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
     pinch = ptrs.size >= 2 ? pinchState() : null;
   });
   cv.addEventListener('pointermove', e => {
+    if (drawing && e.pointerId === drawing.pointerId) {
+      const w = toWorld(e);
+      const st = drawing.st;
+      const last = st.pts[st.pts.length - 1];
+      if (Math.abs(w[0] - last[0]) * cam.s < 0.7 && Math.abs(w[1] - last[1]) * cam.s < 0.7) return;
+      st.pts.push([w[0], w[1]]);
+      worldTransform();
+      ctx.strokeStyle = st.c;
+      ctx.lineWidth = Math.max(st.w, 0.9 / cam.s);
+      ctx.beginPath();
+      ctx.moveTo(last[0], last[1]);
+      ctx.lineTo(w[0], w[1]);
+      ctx.stroke();
+      return;
+    }
     const prev = ptrs.get(e.pointerId);
     if (!prev) return;
     if (ptrs.size === 1) {
@@ -139,6 +221,12 @@
     }
   });
   function pointerEnd(e) {
+    if (drawing && e.pointerId === drawing.pointerId) {
+      const st = drawing.st;
+      drawing = null;
+      if (st.pts.length > 1) sendStroke(st);
+      return;
+    }
     ptrs.delete(e.pointerId);
     pinch = ptrs.size >= 2 ? pinchState() : null;
   }
@@ -162,10 +250,13 @@
   });
 
   // ---- stream ----
+  const byId = new Map();
+
   function reset() {
     window.__board.resets++;
     strokes.length = 0;
     seen.clear();
+    byId.clear();
     current = null;
     strokeCount = 0;
     countEl.textContent = '0 strokes';
@@ -177,32 +268,38 @@
     try { m = JSON.parse(e.data); } catch (_) { return; }
     if (m.t === 'start') {
       window.__board.starts++;
-      if (seen.has(m.id)) { current = null; return; }
+      if (seen.has(m.id)) return;
       seen.add(m.id);
+      if (m.cid && localByCid.has(m.cid)) {          // our own stroke echoed back — adopt the server id
+        localByCid.get(m.cid).id = m.id;
+        byId.set(m.id, localByCid.get(m.cid));
+        return;
+      }
       current = { id: m.id, c: m.c, w: m.w, pts: [[m.x, m.y]] };
       strokes.push(current);
+      byId.set(m.id, current);
       strokeCount++;
       countEl.textContent = strokeCount + ' strokes';
-    } else if (m.t === 'pt' && current && m.id === current.id) {
-      const p = current.pts;
+    } else if (m.t === 'pt') {
+      const st = byId.get(m.id);
+      if (!st) return;
+      const p = st.pts;
       const last = p[p.length - 1];
       if (Math.abs(m.x - last[0]) < 0.3 && Math.abs(m.y - last[1]) < 0.3) return;
       p.push([m.x, m.y]);
       worldTransform();                       // incremental segment (no full redraw)
-      ctx.strokeStyle = current.c || '#000';
-      ctx.lineWidth = Math.max(current.w || 3, 0.9 / cam.s);
+      ctx.strokeStyle = st.c || '#000';
+      ctx.lineWidth = Math.max(st.w || 3, 0.9 / cam.s);
       ctx.beginPath();
       ctx.moveTo(last[0], last[1]);
       ctx.lineTo(m.x, m.y);
       ctx.stroke();
-    } else if (m.t === 'end' && current && m.id === current.id) {
-      current = null;
+    } else if (m.t === 'end') {
+      byId.delete(m.id);
+      if (current && m.id === current.id) current = null;
     } else if (m.t === 'clear') {
-      strokes.length = 0; current = null; strokeCount = 0;
+      strokes.length = 0; byId.clear(); current = null; strokeCount = 0;
       countEl.textContent = '0 strokes';
-      render();
-    } else if (m.t === 'page') {
-      strokes.length = 0; current = null;
       render();
     } else if (m.t === 'view') {
       window.__board.views++;

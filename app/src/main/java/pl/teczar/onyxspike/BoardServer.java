@@ -12,6 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * Minimal HTTP + SSE server.
@@ -39,6 +41,7 @@ public class BoardServer {
     /** #11: every finished stroke is kept so a viewer that joins (or reconnects) gets a snapshot. */
     private static final class Stroke {
         long id; int color; float width; int page;
+        String origin = "t";          // #24: "t" tablet, "w" web
         final java.util.ArrayList<float[]> pts = new java.util.ArrayList<>();
     }
     private static final int MAX_POINTS = 200_000;
@@ -95,8 +98,31 @@ public class BoardServer {
             if (request == null) { s.close(); return; }
             String[] parts = request.split(" ");
             String path = parts.length >= 2 ? parts[1] : "/";
-            String h; int guard = 0;
-            while ((h = in.readLine()) != null && !h.isEmpty() && guard++ < 100) { }
+            String h; int guard = 0; int contentLength = 0;
+            while ((h = in.readLine()) != null && !h.isEmpty() && guard++ < 100) {
+                if (h.regionMatches(true, 0, "Content-Length:", 0, 15)) {
+                    try { contentLength = Integer.parseInt(h.substring(15).trim()); } catch (Throwable ignore) { }
+                }
+            }
+
+            // #24: strokes drawn in a browser arrive as one JSON POST (world coords)
+            if (path.startsWith("/api/stroke")) {
+                if (contentLength > 4_000_000) contentLength = 4_000_000;
+                char[] buf = new char[Math.max(0, contentLength)];
+                int got = 0;
+                while (got < contentLength) {
+                    int n = in.read(buf, got, contentLength - got);     // ISO_8859_1 -> 1 char == 1 byte
+                    if (n < 0) break;
+                    got += n;
+                }
+                boolean ok = acceptWebStroke(new String(buf, 0, got));
+                OutputStream o = s.getOutputStream();
+                o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n"
+                        + "Content-Length: 2\r\nConnection: close\r\n\r\n" + (ok ? "ok" : "no")).getBytes(StandardCharsets.UTF_8));
+                o.flush();
+                s.close();
+                return;
+            }
 
             if (path.startsWith("/stream")) {
                 OutputStream o = s.getOutputStream();
@@ -167,7 +193,7 @@ public class BoardServer {
         }
     }
 
-    public void strokeStart(float x, float y, int color, float width, int page) {
+    public synchronized void strokeStart(float x, float y, int color, float width, int page) {
         strokeId++;
         Stroke st = new Stroke();
         st.id = strokeId; st.color = color; st.width = width; st.page = page;
@@ -178,11 +204,11 @@ public class BoardServer {
             trimHistoryLocked();
         }
         enqueue(String.format(Locale.US,
-                "{\"t\":\"start\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"c\":\"#%06X\",\"w\":%.1f,\"pg\":%d}",
+                "{\"t\":\"start\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"c\":\"#%06X\",\"w\":%.1f,\"pg\":%d,\"o\":\"t\"}",
                 strokeId, x, y, color & 0xFFFFFF, width, page));
     }
 
-    public void strokePoint(float x, float y, float pressure) {
+    public synchronized void strokePoint(float x, float y, float pressure) {
         Stroke st = cur;
         if (st != null) {
             synchronized (history) {
@@ -194,7 +220,7 @@ public class BoardServer {
                 "{\"t\":\"pt\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"pr\":%.2f}", strokeId, x, y, pressure));
     }
 
-    public void strokeEnd() {
+    public synchronized void strokeEnd() {
         cur = null;
         enqueue(String.format(Locale.US, "{\"t\":\"end\",\"id\":%d}", strokeId));
         if (strokeId % 10 == 0) {
@@ -220,8 +246,8 @@ public class BoardServer {
                 if (st.pts.isEmpty()) continue;
                 float[] p0 = st.pts.get(0);
                 sb.append(String.format(Locale.US,
-                        "data: {\"t\":\"start\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"c\":\"#%06X\",\"w\":%.1f,\"pg\":%d,\"sn\":1}\n\n",
-                        st.id, p0[0], p0[1], st.color & 0xFFFFFF, st.width, st.page));
+                        "data: {\"t\":\"start\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"c\":\"#%06X\",\"w\":%.1f,\"pg\":%d,\"o\":\"%s\",\"sn\":1}\n\n",
+                        st.id, p0[0], p0[1], st.color & 0xFFFFFF, st.width, st.page, st.origin));
                 for (int i = 1; i < st.pts.size(); i++) {
                     float[] p = st.pts.get(i);
                     sb.append(String.format(Locale.US,
@@ -232,6 +258,49 @@ public class BoardServer {
             }
         }
         return sb.toString();
+    }
+
+    /** #24: accepts one browser stroke (world coords) into history and broadcasts it. */
+    private synchronized boolean acceptWebStroke(String body) {
+        try {
+            JSONObject j = new JSONObject(body);
+            JSONArray pts = j.optJSONArray("pts");
+            if (pts == null || pts.length() < 2) return false;
+            int color = 0xFF000000 | (int) Long.parseLong(j.optString("c", "#000000").replace("#", ""), 16);
+            float w = (float) j.optDouble("w", 3.0);
+            int pg = j.optInt("pg", 0);
+            String cid = j.optString("cid", "");
+            Stroke st = new Stroke();
+            st.color = color; st.width = w; st.page = pg; st.origin = "w";
+            synchronized (history) {
+                st.id = ++strokeId;
+                for (int i = 0; i < pts.length(); i++) {
+                    JSONArray q = pts.optJSONArray(i);
+                    if (q == null) continue;
+                    st.pts.add(new float[]{(float) q.optDouble(0), (float) q.optDouble(1), 0.5f});
+                    historyPoints++;
+                }
+                history.add(st);
+                trimHistoryLocked();
+            }
+            float[] p0 = st.pts.get(0);
+            String cidJson = cid.isEmpty() ? "" : String.format(Locale.US, ",\"cid\":\"%s\"", cid.replace("\"", ""));
+            enqueue(String.format(Locale.US,
+                    "{\"t\":\"start\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"c\":\"#%06X\",\"w\":%.1f,\"pg\":%d,\"o\":\"w\"%s}",
+                    st.id, p0[0], p0[1], color & 0xFFFFFF, w, pg, cidJson));
+            for (int i = 1; i < st.pts.size(); i++) {
+                float[] p = st.pts.get(i);
+                enqueue(String.format(Locale.US,
+                        "{\"t\":\"pt\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"pr\":%.2f}",
+                        st.id, p[0], p[1], p[2]));
+            }
+            enqueue(String.format(Locale.US, "{\"t\":\"end\",\"id\":%d}", st.id));
+            Log.i(TAG, "WEB_STROKE id=" + st.id + " pts=" + st.pts.size() + " history=" + history.size());
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "WEB_STROKE fail " + t);
+            return false;
+        }
     }
 
     public void clear() {

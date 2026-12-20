@@ -292,6 +292,9 @@ public class MainActivity extends Activity {
                 @Override public void onEnd(long id) {
                     if (surface != null) surface.remoteEnd(id);
                 }
+                @Override public void onDelete(long[] ids) {
+                    if (surface != null) surface.remoteDelete(ids);
+                }
                 @Override public void onClear() {
                     if (surface != null) surface.remoteClear();
                 }
@@ -308,7 +311,7 @@ public class MainActivity extends Activity {
         float cx = surface.getWidth() * 0.5f, cy = surface.getHeight() * 0.35f;
         float x0 = cx - 300f;
         surface.begin(x0, cy);
-        if (board != null) board.strokeStart(surface.wx(x0), surface.wy(cy), 0x000000, 3f / surface.camScale, 0);
+        if (board != null) surface.setStrokeId(board.strokeStart(surface.wx(x0), surface.wy(cy), 0x000000, 3f / surface.camScale, 0));
         for (int i = 1; i <= 120; i++) {
             float x = x0 + i * 5f;
             float y = cy + (float) Math.sin(i / 8.0) * 90f;
@@ -348,7 +351,7 @@ public class MainActivity extends Activity {
                 catch (Throwable t) { Log.w(TAG, "PEN_STATE2 fail " + t); }
             }
             if (surface != null) surface.begin(x, y);
-            if (board != null) board.strokeStart(surface.wx(x), surface.wy(y), 0x000000, 3f / surface.camScale, 0);   // #16: world coords
+            if (board != null) surface.setStrokeId(board.strokeStart(surface.wx(x), surface.wy(y), 0x000000, 3f / surface.camScale, 0));   // #16: world coords, #25: id
         }
         @Override public void onMove(float x, float y, float pr) {
             if (gestureActive) return;
@@ -595,6 +598,7 @@ public class MainActivity extends Activity {
         final java.util.ArrayList<float[]> pts = new java.util.ArrayList<>();
         float w = 3f;
         int color = Color.BLACK;
+        long id = 0;                 // #25: server id (needed for deletions from the browser)
     }
 
     class InkSurface extends SurfaceView implements SurfaceHolder.Callback {
@@ -1011,10 +1015,19 @@ public class MainActivity extends Activity {
         private final java.util.HashMap<Long, WStroke> remote = new java.util.HashMap<>();
         private final Paint remotePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
+        private final Rect remoteBox = new Rect();
+
+        /** #25: id of the stroke currently being drawn (assigned by BoardServer.strokeStart). */
+        void setStrokeId(long id) { WStroke s = curW; if (s != null) s.id = id; }
+
         void remoteStart(long id, float x, float y, int color, float w) {
             WStroke s = new WStroke();
-            s.w = w; s.color = color;
+            s.id = id; s.w = w; s.color = color;
             s.pts.add(new float[]{x, y});
+            synchronized (remoteBox) {
+                float sx = x * camScale + camX, sy = y * camScale + camY;
+                remoteBox.set((int) sx - 10, (int) sy - 10, (int) sx + 10, (int) sy + 10);
+            }
             synchronized (strokes) { strokes.add(s); }
             synchronized (remote) { remote.put(id, s); }
         }
@@ -1041,11 +1054,43 @@ public class MainActivity extends Activity {
                 dirtyNow.union((int) Math.min(x1, x2) - 8, (int) Math.min(y1, y2) - 8,
                                (int) Math.max(x1, x2) + 8, (int) Math.max(y1, y2) + 8);
             }
+            synchronized (remoteBox) {
+                remoteBox.union((int) Math.min(x1, x2) - 10, (int) Math.min(y1, y2) - 10,
+                                (int) Math.max(x1, x2) + 10, (int) Math.max(y1, y2) + 10);
+            }
         }
 
         void remoteEnd(long id) {
             synchronized (remote) { remote.remove(id); }
             renderAll();          // also refresh the normal framebuffer (screencap / surface path)
+            // #25: one regional clean refresh over the stroke so its colour settles and ghosting is cleared
+            Rect r;
+            synchronized (remoteBox) { r = new Rect(remoteBox); remoteBox.setEmpty(); }
+            if (r.intersect(0, 0, buffer != null ? buffer.getWidth() : 0, buffer != null ? buffer.getHeight() : 0)) {
+                try {
+                    EpdController.invalidate(this, r.left, r.top, r.right, r.bottom, UpdateMode.GU);
+                } catch (Throwable t) { Log.w(TAG, "REMOTE_GU fail " + t); }
+            }
+        }
+
+        /** #25: stroke erased from a browser (or the tablet host) — drop it and repaint the world. */
+        void remoteDelete(long[] ids) {
+            java.util.HashSet<Long> kill = new java.util.HashSet<>();
+            for (long v : ids) kill.add(v);
+            boolean changed = false;
+            synchronized (strokes) {
+                for (int i = strokes.size() - 1; i >= 0; i--) {
+                    if (strokes.get(i).id != 0 && kill.contains(strokes.get(i).id)) {
+                        strokes.remove(i);
+                        changed = true;
+                    }
+                }
+            }
+            synchronized (remote) {
+                java.util.Iterator<java.util.Map.Entry<Long, WStroke>> it = remote.entrySet().iterator();
+                while (it.hasNext()) if (kill.contains(it.next().getKey())) it.remove();
+            }
+            if (changed) { repaintWorld(); pushDirty(); }
         }
 
         void remoteClear() {

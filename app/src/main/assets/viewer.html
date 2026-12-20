@@ -34,11 +34,12 @@
 <div id="tools">
   <button id="toolPan" class="on" title="Pan / zoom">&#9995;</button>
   <button id="toolDraw" title="Draw">&#9998;</button>
-  <span class="sw on" data-c="#000000" style="background:#000" title="black"></span>
-  <span class="sw" data-c="#d32f2f" style="background:#d32f2f" title="red"></span>
-  <span class="sw" data-c="#1565c0" style="background:#1565c0" title="blue"></span>
-  <span class="sw" data-c="#2e7d32" style="background:#2e7d32" title="green"></span>
-  <span class="sw" data-c="#f9a825" style="background:#f9a825" title="yellow"></span>
+  <button id="toolErase" title="Eraser (whole stroke)">&#9003;</button>
+  <span class="sw on" data-c="#111111" style="background:#111111" title="black"></span>
+  <span class="sw" data-c="#d92b2b" style="background:#d92b2b" title="red"></span>
+  <span class="sw" data-c="#1b6ef3" style="background:#1b6ef3" title="blue"></span>
+  <span class="sw" data-c="#1e9e52" style="background:#1e9e52" title="green"></span>
+  <span class="sw" data-c="#e68a00" style="background:#e68a00" title="orange"></span>
 </div>
 <div id="hud">
   <span id="dot"></span><span id="state">connecting…</span><span id="count">0 strokes</span>
@@ -120,18 +121,21 @@
   // ---- #24: drawing tools (strokes are sent to /api/stroke in world coords) ----
   const toolPan = document.getElementById('toolPan');
   const toolDraw = document.getElementById('toolDraw');
-  let tool = 'pan', drawColor = '#000000';
+  const toolErase = document.getElementById('toolErase');
+  let tool = 'pan', drawColor = '#111111';
   const localByCid = new Map();
-  let drawing = null;
+  let drawing = null, erasing = false;
 
   function setTool(t) {
     tool = t;
     toolPan.classList.toggle('on', t === 'pan');
     toolDraw.classList.toggle('on', t === 'draw');
-    cv.style.cursor = t === 'draw' ? 'crosshair' : 'grab';
+    toolErase.classList.toggle('on', t === 'erase');
+    cv.style.cursor = t === 'draw' ? 'crosshair' : (t === 'erase' ? 'pointer' : 'grab');
   }
   toolPan.addEventListener('click', () => setTool('pan'));
   toolDraw.addEventListener('click', () => setTool('draw'));
+  toolErase.addEventListener('click', () => setTool('erase'));
   document.querySelectorAll('.sw').forEach(sw => sw.addEventListener('click', () => {
     drawColor = sw.dataset.c;
     document.querySelectorAll('.sw').forEach(x => x.classList.toggle('on', x === sw));
@@ -141,6 +145,46 @@
     const r = cv.getBoundingClientRect();
     return [(ev.clientX - r.left - cam.tx) / cam.s, (ev.clientY - r.top - cam.ty) / cam.s];
   }
+  function sendDel(ids) {
+    fetch('/api/del', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }) }).catch(() => {});
+  }
+  function segDist(px, py, ax, ay, bx, by) {
+    const dx = bx - ax, dy = by - ay;
+    const L = dx * dx + dy * dy;
+    let t = L > 0 ? ((px - ax) * dx + (py - ay) * dy) / L : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+  }
+  function hitStroke(st, wx, wy, tol) {
+    const p = st.pts;
+    if (!p || !p.length) return false;
+    if (p.length === 1) return Math.hypot(wx - p[0][0], wy - p[0][1]) <= tol;
+    for (let i = 1; i < p.length; i++) {
+      if (segDist(wx, wy, p[i - 1][0], p[i - 1][1], p[i][0], p[i][1]) <= tol) return true;
+    }
+    return false;
+  }
+  function eraseAt(ev) {
+    const w = toWorld(ev);
+    const tol = 10 / cam.s;
+    for (let i = strokes.length - 1; i >= 0; i--) {
+      const st = strokes[i];
+      if (st.id == null) continue;               // not yet confirmed by the server
+      if (!hitStroke(st, w[0], w[1], tol)) continue;
+      const id = st.id, cid = st.cid;
+      strokes.splice(i, 1);
+      byId.delete(id);
+      seen.delete(id);
+      if (cid) localByCid.delete(cid);
+      strokeCount = Math.max(0, strokeCount - 1);
+      countEl.textContent = strokeCount + ' strokes';
+      render();
+      sendDel([id]);
+      return;
+    }
+  }
+
   function sendStroke(st) {
     const body = JSON.stringify({
       c: st.c, w: st.w, pg: 0, cid: st.cid,
@@ -166,6 +210,12 @@
 
   cv.addEventListener('pointerdown', e => {
     e.preventDefault();
+    if (tool === 'erase') {
+      erasing = true;
+      try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+      eraseAt(e);
+      return;
+    }
     if (tool === 'draw') {
       if (drawing) return;
       const w = toWorld(e);
@@ -187,6 +237,7 @@
     pinch = ptrs.size >= 2 ? pinchState() : null;
   });
   cv.addEventListener('pointermove', e => {
+    if (erasing) { eraseAt(e); return; }
     if (drawing && e.pointerId === drawing.pointerId) {
       const w = toWorld(e);
       const st = drawing.st;
@@ -221,6 +272,7 @@
     }
   });
   function pointerEnd(e) {
+    if (erasing) { erasing = false; return; }
     if (drawing && e.pointerId === drawing.pointerId) {
       const st = drawing.st;
       drawing = null;
@@ -270,10 +322,9 @@
       window.__board.starts++;
       if (seen.has(m.id)) return;
       seen.add(m.id);
-      if (m.cid && localByCid.has(m.cid)) {          // our own stroke echoed back — adopt the server id
-        localByCid.get(m.cid).id = m.id;
-        byId.set(m.id, localByCid.get(m.cid));
-        return;
+      if (m.cid && localByCid.has(m.cid)) {          // our own stroke echoed back — adopt the server id only
+        localByCid.get(m.cid).id = m.id;             // (do NOT register in byId: echo pt frames would
+        return;                                      //  retrace the stroke from its end and draw a bogus chord)
       }
       current = { id: m.id, c: m.c, w: m.w, pts: [[m.x, m.y]] };
       strokes.push(current);
@@ -297,6 +348,15 @@
     } else if (m.t === 'end') {
       byId.delete(m.id);
       if (current && m.id === current.id) current = null;
+    } else if (m.t === 'del') {
+      const ids = new Set((m.ids || []).map(Number));
+      for (let i = strokes.length - 1; i >= 0; i--) {
+        const st = strokes[i];
+        if (ids.has(st.id)) { strokes.splice(i, 1); byId.delete(st.id); seen.delete(st.id); }
+      }
+      strokeCount = strokes.length;
+      countEl.textContent = strokeCount + ' strokes';
+      render();
     } else if (m.t === 'clear') {
       strokes.length = 0; byId.clear(); current = null; strokeCount = 0;
       countEl.textContent = '0 strokes';

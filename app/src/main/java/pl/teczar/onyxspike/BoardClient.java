@@ -2,6 +2,7 @@ package pl.teczar.onyxspike;
 
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -22,6 +23,7 @@ public class BoardClient {
         void onStart(long id, float x, float y, int color, float w);
         void onPoint(long id, float x, float y);
         void onEnd(long id);
+        void onDelete(long[] ids);
         void onClear();
     }
 
@@ -68,6 +70,15 @@ public class BoardClient {
                         JSONObject m = new JSONObject(line.substring(6));
                         String t = m.optString("t");
                         if ("clear".equals(t)) { l.onClear(); continue; }
+                        if ("del".equals(t)) {
+                            JSONArray a = m.optJSONArray("ids");
+                            if (a != null && a.length() > 0) {
+                                long[] ids = new long[a.length()];
+                                for (int i = 0; i < a.length(); i++) ids[i] = a.optLong(i);
+                                l.onDelete(ids);
+                            }
+                            continue;
+                        }
                         if (self.equals(m.optString("o", ""))) continue;   // our own strokes: already drawn
                         long id = m.optLong("id");
                         if ("start".equals(t)) {

@@ -105,8 +105,8 @@ public class BoardServer {
                 }
             }
 
-            // #24: strokes drawn in a browser arrive as one JSON POST (world coords)
-            if (path.startsWith("/api/stroke")) {
+            // #24/#25: strokes drawn in a browser arrive as one JSON POST (world coords); /api/del erases strokes
+            if (path.startsWith("/api/stroke") || path.startsWith("/api/del")) {
                 if (contentLength > 4_000_000) contentLength = 4_000_000;
                 char[] buf = new char[Math.max(0, contentLength)];
                 int got = 0;
@@ -115,7 +115,8 @@ public class BoardServer {
                     if (n < 0) break;
                     got += n;
                 }
-                boolean ok = acceptWebStroke(new String(buf, 0, got));
+                String payload = new String(buf, 0, got);
+                boolean ok = path.startsWith("/api/del") ? acceptDel(payload) : acceptWebStroke(payload);
                 OutputStream o = s.getOutputStream();
                 o.write(("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n"
                         + "Content-Length: 2\r\nConnection: close\r\n\r\n" + (ok ? "ok" : "no")).getBytes(StandardCharsets.UTF_8));
@@ -193,7 +194,7 @@ public class BoardServer {
         }
     }
 
-    public synchronized void strokeStart(float x, float y, int color, float width, int page) {
+    public synchronized long strokeStart(float x, float y, int color, float width, int page) {
         strokeId++;
         Stroke st = new Stroke();
         st.id = strokeId; st.color = color; st.width = width; st.page = page;
@@ -206,6 +207,7 @@ public class BoardServer {
         enqueue(String.format(Locale.US,
                 "{\"t\":\"start\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"c\":\"#%06X\",\"w\":%.1f,\"pg\":%d,\"o\":\"t\"}",
                 strokeId, x, y, color & 0xFFFFFF, width, page));
+        return strokeId;
     }
 
     public synchronized void strokePoint(float x, float y, float pressure) {
@@ -258,6 +260,36 @@ public class BoardServer {
             }
         }
         return sb.toString();
+    }
+
+    /** #25: erases strokes by id (any author); broadcasts a "del" frame. */
+    private synchronized boolean acceptDel(String body) {
+        try {
+            JSONArray ids = new JSONObject(body).optJSONArray("ids");
+            if (ids == null || ids.length() == 0) return false;
+            java.util.HashSet<Long> kill = new java.util.HashSet<>();
+            for (int i = 0; i < ids.length(); i++) kill.add(ids.optLong(i));
+            StringBuilder out = new StringBuilder();
+            synchronized (history) {
+                for (int i = history.size() - 1; i >= 0; i--) {
+                    Stroke st = history.get(i);
+                    if (st.id != 0 && kill.contains(st.id)) {
+                        historyPoints -= st.pts.size();
+                        history.remove(i);
+                        if (out.length() > 0) out.append(',');
+                        out.append(st.id);
+                    }
+                }
+            }
+            if (out.length() == 0) return true;
+            String frame = "{\"t\":\"del\",\"ids\":[" + out + "]}";
+            enqueue(frame);
+            Log.i(TAG, "WEB_DEL ids=" + out + " history=" + history.size());
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "WEB_DEL fail " + t);
+            return false;
+        }
     }
 
     /** #24: accepts one browser stroke (world coords) into history and broadcasts it. */

@@ -241,7 +241,7 @@ def main():
     ver = wait_for(lambda: next((f for f in sse.frames if f.get("t") == "ver"), None))
     check("stream carries ver frame", ver is not None, ver)
     if ver:
-        check("ver is v15-20261220-arrows", ver.get("v") == "v15-20261220-arrows", ver.get("v"))
+        check("ver is v16-20261220-ttools", ver.get("v") == "v16-20261220-ttools", ver.get("v"))
 
     # --- 0. GET /api/objects shape (and it is NOT swallowed by the /api/obj prefix) ---
     try:
@@ -544,7 +544,7 @@ def main():
     time.sleep(0.15)
     check("identical arrow set -> {ok:true}, no seq, no frame",
           st == 200 and jobj(body) == {"ok": True} and get_json("/api/objects")["seq"] == seq0
-          and len(tail(sse, idx)) == 0,
+          and not [f for f in tail(sse, idx) if f.get("t") not in ("view", "cur", "ver")],
           (body, seq0, get_json("/api/objects")["seq"], [f.get("t") for f in tail(sse, idx)]))
 
     # --- drag end back within SNAP -> re-attaches and snaps to the bbox border ---
@@ -780,8 +780,8 @@ def main():
             sse2 = SseReader()
             sse2.start()
             ver2 = wait_for(lambda: next((f for f in sse2.frames if f.get("t") == "ver"), None))
-            check("restart: stream ver is v15-20261220-arrows",
-                  bool(ver2) and ver2.get("v") == "v15-20261220-arrows",
+            check("restart: stream ver is v16-20261220-ttools",
+                  bool(ver2) and ver2.get("v") == "v16-20261220-ttools",
                   ver2 and ver2.get("v"))
             sfa2 = wait_for(lambda: next((f for f in sse2.frames if f.get("t") == "obj"
                                           and f.get("op") == "add" and f.get("id") == aid

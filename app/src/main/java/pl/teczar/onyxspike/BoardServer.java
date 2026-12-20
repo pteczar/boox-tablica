@@ -68,7 +68,7 @@ import org.json.JSONObject;
 public class BoardServer {
     private static final String TAG = "ONYXSPIKE";
     /** Bump whenever assets/viewer.html changes: stale tabs compare it with their own VER and reload. */
-    public static final String UI_VERSION = "v15-20261220-arrows";
+    public static final String UI_VERSION = "v16-20261220-ttools";
 
     public interface HtmlSource { String html(); }
 
@@ -714,18 +714,31 @@ public class BoardServer {
     }
 
     public synchronized long strokeStart(float x, float y, int color, float width, int page) {
+        return strokeStart(x, y, color, width, page, 1f, false);
+    }
+
+    /**
+     * #v16: tablet-drawn strokes can be highlighters too. Stores alpha (clamped 0.15..1) and the
+     * highlighter flag on the Stroke and emits the start frame through the same startJson as web
+     * strokes, so the live SSE start frame, the snapshot, /api/strokes and board.json all carry
+     * a/hl (plus tool:"hl" for highlighters) for tablet ink exactly as they do for web ink.
+     */
+    public synchronized long strokeStart(float x, float y, int color, float width, int page,
+                                         float alpha, boolean hl) {
         long s;
         synchronized (history) {
             strokeId++;
             Stroke st = new Stroke();
             st.id = strokeId; st.color = color; st.width = width; st.page = page;
+            st.alpha = clampAlpha(alpha);
+            st.highlighter = hl;
             st.pts.add(new float[]{x, y, 0f});
             history.add(st);
             cur = st;
             trimHistoryLocked();
             s = ++seq;
             pushLocked(s, startJson(s, strokeId, x, y, color, width, page, "t", null, "",
-                    1f, false, false));
+                    st.alpha, st.highlighter, false));
         }
         return strokeId;
     }

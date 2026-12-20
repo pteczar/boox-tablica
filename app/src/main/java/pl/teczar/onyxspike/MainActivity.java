@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.InputType;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
@@ -30,6 +31,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -129,6 +131,40 @@ public class MainActivity extends Activity {
         qp.topMargin = 130; qp.leftMargin = 20;
         bQr.setOnClickListener(v -> showQr());
         root.addView(bQr, qp);
+
+        // v16: tool column on the LEFT, right under QR (QR ends at y=280, the diagnostics text stays
+        // above y=300, the right stack is untouched). The same tools the web viewer has: colour,
+        // width, highlighter, eraser, undo, sticky note, arrow - on top of the existing SEL/DEL.
+        colorBtn = addToolButton(root, 330, "KOLOR 1/" + PALETTE.length, v -> {
+            colorIdx = (colorIdx + 1) % PALETTE.length;
+            toolMsg = "";
+            applyToolState();
+        });
+        widthBtn = addToolButton(root, 462, "GRUB " + PEN_W_PX[0], v -> {
+            widthIdx = (widthIdx + 1) % PEN_W_PX.length;
+            toolMsg = "";
+            applyToolState();
+        });
+        hlBtn = addToolButton(root, 594, "HL OFF", v -> {
+            hlMode = !hlMode;
+            toolMsg = "";
+            applyToolState();
+        });
+        gumBtn = addToolButton(root, 726, "GUM OFF", v -> {
+            gumMode = !gumMode;
+            if (gumMode) arrowMode = false;            // GUM and STRZALKA are exclusive tools
+            toolMsg = "";
+            applyToolState();
+        });
+        undoBtn = addToolButton(root, 858, "COFNIJ", v -> undoLastStroke());
+        noteBtn = addToolButton(root, 990, "NOTATKA", v -> createNote());
+        arrowBtn = addToolButton(root, 1122, "STRZALKA OFF", v -> {
+            arrowMode = !arrowMode;
+            if (arrowMode) gumMode = false;            // STRZALKA and GUM are exclusive tools
+            toolMsg = "";
+            applyToolState();
+        });
+        applyToolState();
 
         // v14 (design-select-move §7.1): SEL + DEL in the existing top-right stack, right under REGION
         // (REGION ends at 630). SEL only flips InkSurface.selectMode; DEL posts /api/del for the selection.
@@ -251,6 +287,8 @@ public class MainActivity extends Activity {
     private volatile long tDownNs = 0;
     private volatile boolean penDownNow = false;
     private volatile boolean penInSel = false;            // v14: the gesture in flight is a SEL gesture (no ink)
+    private volatile boolean penInGum = false;            // v16: the gesture in flight is a GUM erase tap (no ink)
+    private volatile boolean penInArrow = false;          // v16: the gesture in flight is a STRZALKA drag (no ink)
 
     /** #8: sesja odreczna trzymana na stale (jak w natywnych Notes) — zamykana przy onPause. */
     private static final boolean SESSION_ALWAYS = true;    // #8: sesja otwarta bez timera (jak natywne Notes)
@@ -300,6 +338,23 @@ public class MainActivity extends Activity {
     private volatile String selHud = "";        // v14: "SEL n" shown in the HUD
     private volatile String selMsg = "";        // v14: "MOVE FAIL" / "RESIZE FAIL"
 
+    // ---- v16: tablet tools (the same set the web viewer has). The pen thread reads the modes for
+    //      routing, InkSurface reads the colour/width/hl in begin(), the buttons write them on the
+    //      UI thread. Every field is volatile: it crosses UI / pen / render threads. ----
+    private static final int[] PALETTE = {0xFF111111, 0xFFD92B2B, 0xFF1B6EF3, 0xFF1E9E52, 0xFFE68A00};
+    private static final int[] PEN_W_PX = {3, 6, 12};   // GRUB: pen width in SCREEN px -> world = px / camScale
+    private static final float HL_ALPHA = 0.35f;        // highlighter opacity (viewer HL_A)
+    private static final int UNDO_MAX = 24;             // bounded COFNIJ stack
+    private volatile int colorIdx = 0;                  // KOLOR
+    private volatile int widthIdx = 0;                  // GRUB
+    private volatile boolean hlMode = false;            // HL
+    private volatile boolean gumMode = false;           // GUM (eraser)
+    private volatile boolean arrowMode = false;         // STRZALKA
+    private volatile String toolMsg = "";               // last tool result, shown in the HUD
+    private volatile long curStrokeId = 0L;             // id of the tablet ink stroke in flight (COFNIJ)
+    private final java.util.ArrayDeque<Long> undoIds = new java.util.ArrayDeque<>();
+    private Button colorBtn, widthBtn, hlBtn, gumBtn, undoBtn, noteBtn, arrowBtn;
+
     /** v14 §7.1: toggling SEL only flips InkSurface.selectMode (volatile) - the buffer is never touched here. */
     private void toggleSelectMode() {
         InkSurface s = surface;
@@ -341,6 +396,194 @@ public class MainActivity extends Activity {
             selMsg = "";
         });
     }
+
+    // =====================================================================================
+    // v16: tablet tools - colour, width, highlighter, eraser, undo, sticky note, arrow
+    //      (the same options the web viewer offers; the wire formats match the viewer's)
+    // =====================================================================================
+
+    /** v16: one dark rounded button of the left tool column (x=20, 200x124, 12.5sp white text). */
+    private Button addToolButton(FrameLayout root, int topMargin, String text, View.OnClickListener onClick) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(12.5f);
+        b.setPadding(6, 2, 6, 2);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(18f);
+        bg.setColor(0xF0222222);                                     // dark, like the cursorChip
+        b.setBackground(bg);
+        b.setOnClickListener(onClick);
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(200, 124);
+        p.gravity = Gravity.TOP | Gravity.START;
+        p.leftMargin = 20;
+        p.topMargin = topMargin;
+        root.addView(b, p);
+        return b;
+    }
+
+    /** v16: pushes the tool state into InkSurface (live pen colour/width/hl) and refreshes labels. */
+    private void applyToolState() {
+        InkSurface s = surface;
+        if (s != null) {
+            s.toolColor = PALETTE[colorIdx];
+            s.toolWpx = PEN_W_PX[widthIdx];
+            s.toolHl = hlMode;
+        }
+        if (colorBtn != null) colorBtn.setText("KOLOR " + (colorIdx + 1) + "/" + PALETTE.length);
+        if (widthBtn != null) widthBtn.setText("GRUB " + PEN_W_PX[widthIdx]);
+        if (hlBtn != null) hlBtn.setText(hlMode ? "HL ON" : "HL OFF");
+        if (gumBtn != null) gumBtn.setText(gumMode ? "GUM ON" : "GUM OFF");
+        if (arrowBtn != null) arrowBtn.setText(arrowMode ? "STRZALKA ON" : "STRZALKA OFF");
+        Log.i(TAG, "TOOL color=" + hex6(PALETTE[colorIdx]) + " w=" + PEN_W_PX[widthIdx]
+                + " hl=" + hlMode + " gum=" + gumMode + " arrow=" + arrowMode);
+    }
+
+    /** v16: COFNIJ - pops the newest tablet stroke id, drops it locally, POSTs /api/del. */
+    private void undoLastStroke() {
+        final InkSurface s = surface;
+        if (s == null) return;
+        long id;
+        synchronized (undoIds) {
+            Long boxed = undoIds.pollLast();
+            id = (boxed == null) ? 0L : boxed.longValue();
+        }
+        if (id == 0L) { toolMsg = "COFNIJ: brak"; return; }
+        s.removeStrokeLocal(id);
+        toolMsg = "COFNIJ " + id;
+        Log.i(TAG, "UNDO_TABLET id=" + id);
+        postToolJson("/api/del", "{\"ids\":[" + id + "],\"uid\":\"" + InkSurface.UID_TABLET + "\"}", "UndoDel", "COFNIJ FAIL");
+    }
+
+    /** v16: COFNIJ stack push - called on pen-up of a tablet ink stroke (id from board.strokeStart). */
+    private void pushUndo(long id) {
+        if (id == 0L) return;
+        synchronized (undoIds) {
+            undoIds.addLast(Long.valueOf(id));
+            while (undoIds.size() > UNDO_MAX) undoIds.removeFirst();
+        }
+    }
+
+    /** v16: an external clear (viewer / another client) invalidates the COFNIJ stack. */
+    private void clearUndo() {
+        synchronized (undoIds) { undoIds.clear(); }
+    }
+
+    /** v16: GUM - one pen tap: pick note/shape/arrow/stroke and POST /api/del (no drawing). */
+    private void eraseAt(float sx, float sy) {
+        InkSurface s = surface;
+        if (s == null) return;
+        long id = s.eraseHit(sx, sy);
+        if (id == 0L) { toolMsg = "GUM: nic"; return; }
+        toolMsg = "GUM " + id;                                       // which id was hit, in the HUD
+        Log.i(TAG, "GUM_HIT id=" + id);
+        postToolJson("/api/del", "{\"ids\":[" + id + "],\"uid\":\"" + InkSurface.UID_TABLET + "\"}", "GumDel", "GUM FAIL");
+    }
+
+    /** v16: NOTATKA - empty 220x140 note at the view centre, then the text dialog. */
+    private void createNote() {
+        final InkSurface s = surface;
+        if (s == null) return;
+        int w = s.getWidth(), h = s.getHeight();
+        if (w <= 0 || h <= 0) return;
+        final float nx = s.wx(w * 0.5f) - 110f;                      // 220x140 world units, centred
+        final float ny = s.wy(h * 0.5f) - 70f;
+        final String cid = "tn" + System.currentTimeMillis();
+        final String body = "{\"op\":\"add\",\"uid\":\"" + InkSurface.UID_TABLET + "\",\"cid\":\"" + cid + "\""
+                + ",\"pg\":0,\"x\":" + f1(nx) + ",\"y\":" + f1(ny) + ",\"w\":220,\"h\":140"
+                + ",\"c\":\"" + hex6(PALETTE[colorIdx]) + "\",\"text\":\"\"}";
+        toolMsg = "NOTATKA...";
+        Log.i(TAG, "NOTE_ADD_POST " + body);
+        Thread t = new Thread(() -> {
+            String resp = s.postJson("/api/note", body);
+            Log.i(TAG, "NOTE_ADD_DONE resp=" + resp);
+            long nid = okId(resp);
+            if (nid <= 0L) { toolMsg = "NOTATKA FAIL"; return; }
+            toolMsg = "NOTATKA " + nid;
+            s.requestObjectsRefresh();                               // the empty note shows up right away
+            ui.post(() -> askNoteText(nid));
+        }, "NoteAdd");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** v16: note text dialog; OK sends the text, OK-on-empty and Cancel delete the fresh note. */
+    private void askNoteText(final long id) {
+        if (isFinishing() || isDestroyed()) return;
+        final EditText et = new EditText(this);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        et.setMinLines(2);
+        et.setMaxLines(3);                                           // plain, 2-3 lines
+        et.setHint("Notatka");
+        // v16-fix: outside tap must not silently dismiss the dialog (it leaked an empty note).
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("NOTATKA").setView(et)
+                .setCancelable(false)
+                .setPositiveButton("OK", (d, w) -> {
+                    String txt = (et.getText() == null) ? "" : et.getText().toString().trim();
+                    if (txt.length() == 0) { deleteNote(id); return; }
+                    postToolJson("/api/note", "{\"op\":\"set\",\"uid\":\"" + InkSurface.UID_TABLET
+                            + "\",\"id\":" + id + ",\"text\":" + jsonStr(txt) + "}", "NoteSet", "NOTATKA FAIL");
+                })
+                .setNegativeButton("ANULUJ", (d, w) -> deleteNote(id))
+                .create();
+        dlg.setOnCancelListener(d -> deleteNote(id));
+        dlg.show();
+        et.requestFocus();
+    }
+
+    /** v16: drops a sticky note that never got text. */
+    private void deleteNote(long id) {
+        postToolJson("/api/note", "{\"op\":\"del\",\"uid\":\"" + InkSurface.UID_TABLET + "\",\"ids\":[" + id + "]}",
+                "NoteDel", "NOTATKA FAIL");
+    }
+
+    /** v16: ARROW_POST - the pen thread built the body; the HTTP call runs off it. */
+    private void postToolJson(final String path, final String body, final String name, final String failMsg) {
+        final InkSurface s = surface;
+        if (s == null) return;
+        Log.i(TAG, "TOOL_POST " + path + " " + body);
+        Thread t = new Thread(() -> {
+            String resp = s.postJson(path, body);
+            Log.i(TAG, "TOOL_POST_DONE " + path + " resp=" + resp);
+            if (resp == null || resp.indexOf("\"ok\":true") < 0) { toolMsg = failMsg; return; }
+            s.requestObjectsRefresh();                               // exact mirror even if the sink was throttled
+        }, name);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** v16: {"ok":true,"id":N} -> N; 0 on failure. */
+    private static long okId(String resp) {
+        if (resp == null || resp.indexOf("\"ok\":true") < 0) return 0L;
+        try { return new JSONObject(resp).optLong("id", 0L); } catch (Throwable t) { return 0L; }
+    }
+
+    /** v16: minimal JSON string encoder for the note text (quotes, backslash, control chars). */
+    private static String jsonStr(String s) {
+        if (s == null) return "\"\"";
+        StringBuilder b = new StringBuilder(s.length() + 2);
+        b.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            switch (ch) {
+                case '"': b.append("\\\""); break;
+                case '\\': b.append("\\\\"); break;
+                case '\n': b.append("\\n"); break;
+                case '\r': b.append("\\r"); break;
+                case '\t': b.append("\\t"); break;
+                default:
+                    if (ch < 0x20) b.append(String.format(Locale.US, "\\u%04x", (int) ch));
+                    else b.append(ch);
+            }
+        }
+        return b.append('"').toString();
+    }
+
+    private static String hex6(int c) { return String.format(Locale.US, "#%06X", c & 0xFFFFFF); }
+    private static String f1(float v) { return String.format(Locale.US, "%.1f", v); }
 
     /** #11: dialog with a QR code pointing at the viewer page. */
     private void showQr() {
@@ -518,9 +761,32 @@ public class MainActivity extends Activity {
             penInSel = sel;
             if (sel) {
                 surface.selDown(x, y);
-            } else {
-                if (surface != null) surface.begin(x, y);
-                if (board != null) surface.setStrokeId(board.strokeStart(surface.wx(x), surface.wy(y), 0x000000, 3f / surface.camScale, 0));   // #16: world coords, #25: id
+                return;
+            }
+            // v16: tablet tool routing - SEL first (above), then GUM, then STRZALKA, else plain ink.
+            // penDownNow stays set/cleared by onDown/onUp in every mode, so the render loop and the
+            // objects mirror keep treating any pen gesture the same way.
+            boolean gum = gumMode;
+            boolean arr = !gum && arrowMode;
+            penInGum = gum;
+            penInArrow = arr;
+            if (gum) {
+                eraseAt(x, y);                                       // tap = erase that id, no drawing
+                return;
+            }
+            if (arr) {
+                if (surface != null) surface.arrowDown(x, y);        // pen down = the arrow tail
+                return;
+            }
+            curStrokeId = 0L;
+            if (surface != null) surface.begin(x, y);
+            if (board != null && surface != null) {
+                // v16: KOLOR colour, GRUB width (screen px -> world at this zoom), HL -> alpha + hl flag
+                long id = board.strokeStart(surface.wx(x), surface.wy(y), PALETTE[colorIdx],
+                        PEN_W_PX[widthIdx] / Math.max(0.01f, surface.camScale), 0,
+                        hlMode ? HL_ALPHA : 1f, hlMode);
+                surface.setStrokeId(id);                             // #25: id for COFNIJ / remote del
+                curStrokeId = id;
             }
         }
         @Override public void onMove(float x, float y, float pr) {
@@ -530,22 +796,36 @@ public class MainActivity extends Activity {
                 if (surface != null) surface.selMove(x, y, pr);
                 return;
             }
+            if (penInGum) return;                              // v16: the eraser never paints
+            if (penInArrow) {                                  // v16: STRZALKA preview only, no ink
+                if (surface != null) surface.arrowMove(x, y, pr);
+                return;
+            }
             if (surface != null) surface.move(x, y, pr);
             if (PUSH && surface != null) surface.pushNow();   // REFERENCJA: kafle w trakcie kreski
-            if (board != null) board.strokePoint(surface.wx(x), surface.wy(y), pr);    // #16: world coords
+            if (board != null && surface != null) board.strokePoint(surface.wx(x), surface.wy(y), pr);    // #16: world coords
         }
         @Override public void onUp(float x, float y, float pr) {
             if (gestureActive) return;
             tEnd = System.currentTimeMillis();
             penDownNow = false;
             boolean sel = penInSel;
+            boolean gum = penInGum;
+            boolean arr = penInArrow;
             penInSel = false;
+            penInGum = false;
+            penInArrow = false;
             if (sel) {                                         // v14: commit the gesture (move POST / resize POST / marquee)
                 if (surface != null) surface.selUp(x, y);
+            } else if (gum) {                                  // v16: the erase already ran on pen down
+            } else if (arr) {                                  // v16: STRZALKA - commit the arrow (POST /api/obj add)
+                if (surface != null) surface.arrowUp(x, y);
             } else {
                 if (surface != null) surface.end(x, y);
                 if (PUSH && surface != null) surface.pushNow();   // utrwal kreske w warstwie raz, po odlozeniu
                 if (board != null) board.strokeEnd();              // P1: domknij kreske u widzow
+                pushUndo(curStrokeId);                             // v16: COFNIJ stack (tablet-drawn ink only)
+                curStrokeId = 0L;
             }
             if (PUSH) {
                 if (SESSION_ALWAYS) {
@@ -609,6 +889,7 @@ public class MainActivity extends Activity {
             String extra = "";
             if (selHud != null && selHud.length() > 0) extra = "\n" + selHud;
             if (selMsg != null && selMsg.length() > 0) extra = extra + (extra.length() > 0 ? " " : "\n") + selMsg;
+            if (toolMsg != null && toolMsg.length() > 0) extra = extra + "\n" + toolMsg;   // v16: last tool result
             hud.setText(String.format(Locale.US,
                     "v16 · STYL: %s\nRUCH %d | LISTY %d | PKT %d\nBEGIN %d END %d (%d ms)%s",
                     hudStyle, moves, lists, totalPts, tBegin, tEnd,
@@ -826,6 +1107,12 @@ public class MainActivity extends Activity {
         final java.util.ArrayList<WStroke> strokes = new java.util.ArrayList<>();
         private WStroke curW;
 
+        // ---- v16: current tablet tool state (written by the toolbar via applyToolState(); read here
+        //      by begin() for the live line + the committed WStroke, and by the STRZALKA preview) ----
+        volatile int toolColor = 0xFF111111;     // KOLOR
+        volatile int toolWpx = 3;                // GRUB, screen px
+        volatile boolean toolHl = false;         // HL
+
         // ---- v10: sticky notes. Fetched off the render loop, read only by repaintWorld. ----
         private volatile List<Note> notes = Collections.emptyList();   // last successful GET /api/objects -> notes
         // ---- v14: unified mirror from GET /api/objects (§7.2): notes + shapes/arrows + snapshot seq ----
@@ -896,10 +1183,20 @@ public class MainActivity extends Activity {
             strokeBox.set((int) x - 8, (int) y - 8, (int) x + 8, (int) y + 8);
             dirtyNow.setEmpty();
             WStroke s = new WStroke();
-            s.w = 3f / camScale;                       // #16: width in world units
+            s.w = Math.max(1f, toolWpx) / camScale;     // v16: GRUB width, world = screen px / camScale
+            s.color = toolColor;                        // v16: KOLOR
+            s.hl = toolHl;                              // v16: HL -> alpha + MULTIPLY (applyStrokeStyle)
+            s.alpha = toolHl ? HL_ALPHA : 1f;
             s.pts.add(new float[]{wx(x), wy(y)});
             curW = s;
             synchronized (strokes) { strokes.add(s); }
+            // v16: the live line looks exactly like the stroke that will be repainted after pen-up
+            // (same colour, same width, and for HL the same pre-blend + MULTIPLY the draw pass uses)
+            pen.setColor(toolHl ? hlTint(toolColor, HL_ALPHA) : toolColor);
+            pen.setAlpha(255);
+            pen.setXfermode(toolHl ? multiplyXfer : null);
+            pen.setStrokeCap(toolHl ? Paint.Cap.BUTT : Paint.Cap.ROUND);
+            pen.setStrokeWidth(Math.max(1f, toolWpx));
         }
 
         private void grow(float x, float y) {
@@ -913,7 +1210,7 @@ public class MainActivity extends Activity {
             if (d > 40f) { lastX = x; lastY = y; return; }   // odsiew skokow digitizera (igielki)
 
             Canvas c = bufCanvas != null ? bufCanvas : new Canvas(buffer);
-            pen.setStrokeWidth(2.6f + 2.2f * Math.max(0f, Math.min(1f, pr)));
+            pen.setStrokeWidth(Math.max(1f, toolWpx));          // v16: live width = GRUB (begin() set the rest)
             c.drawLine(lastX, lastY, x, y, pen);
             if (curW != null) curW.pts.add(new float[]{wx(x), wy(y)});   // #16: zapis punktu w swiecie
             grow(lastX, lastY); grow(x, y);
@@ -2170,25 +2467,35 @@ public class MainActivity extends Activity {
                 if (o == null || !"arrow".equals(o.k)) continue;
                 float[] e = new float[4];
                 arrowEndsOf(o, true, e);                            // v15 §4.4: move preview + attach resolved
-                float x1 = e[0], y1 = e[1], x2 = e[2], y2 = e[3];
-                float sx1 = x1 * s + camX, sy1 = y1 * s + camY, sx2 = x2 * s + camX, sy2 = y2 * s + camY;
-                st.setColor(o.color);
-                st.setStrokeWidth(Math.max(0.6f, o.bw * s));
-                c.drawLine(sx1, sy1, sx2, sy2, st);
-                float len = (float) Math.hypot(sx2 - sx1, sy2 - sy1);
-                if (len < 1f) continue;
-                float hl = Math.min((10f + 2f * o.bw) * s, 0.45f * len);
-                float hh = Math.min((5f + o.bw) * s, 0.45f * len);
-                float ux = (sx2 - sx1) / len, uy = (sy2 - sy1) / len;
-                float bx = sx2 - ux * hl, by = sy2 - uy * hl;
-                Path tri = new Path();
-                tri.moveTo(sx2, sy2);
-                tri.lineTo(bx - uy * hh, by + ux * hh);
-                tri.lineTo(bx + uy * hh, by - ux * hh);
-                tri.close();
-                hd.setColor(o.color);
-                c.drawPath(tri, hd);
+                float sx1 = e[0] * s + camX, sy1 = e[1] * s + camY, sx2 = e[2] * s + camX, sy2 = e[3] * s + camY;
+                arrowShape(c, sx1, sy1, sx2, sy2, o.color, o.bw, st, hd);
             }
+        }
+
+        /**
+         * v14 §4.6 / v16: one arrow in screen coords - the segment plus the filled head at (sx2,sy2).
+         * Shared by drawArrows() (model arrows) and the STRZALKA preview, so the preview can never
+         * differ from the arrow the server will store.
+         */
+        private void arrowShape(Canvas c, float sx1, float sy1, float sx2, float sy2,
+                                int color, float bwWorld, Paint st, Paint hd) {
+            float s = camScale;
+            st.setColor(color);
+            st.setStrokeWidth(Math.max(0.6f, bwWorld * s));
+            c.drawLine(sx1, sy1, sx2, sy2, st);
+            float len = (float) Math.hypot(sx2 - sx1, sy2 - sy1);
+            if (len < 1f) return;
+            float hl = Math.min((10f + 2f * bwWorld) * s, 0.45f * len);
+            float hh = Math.min((5f + bwWorld) * s, 0.45f * len);
+            float ux = (sx2 - sx1) / len, uy = (sy2 - sy1) / len;
+            float bx = sx2 - ux * hl, by = sy2 - uy * hl;
+            Path tri = new Path();
+            tri.moveTo(sx2, sy2);
+            tri.lineTo(bx - uy * hh, by + ux * hh);
+            tri.lineTo(bx + uy * hh, by - ux * hh);
+            tri.close();
+            hd.setColor(color);
+            c.drawPath(tri, hd);
         }
 
         /** v14 §2.6: selection outline + handles (single selection) and the marquee, into the buffer. */
@@ -2197,7 +2504,8 @@ public class MainActivity extends Activity {
             boolean marquee = (sdMode == SD_MARQUEE);
             long snapId = pgSnapId;                                  // v15 §4.7: arrow-end snap indicator
             boolean snap = (snapId != 0L && sdMode == SD_HANDLE);
-            if (cur.length == 0 && !marquee && !snap) return;
+            boolean arrowDraft = arrowDrag;                          // v16: STRZALKA preview lives in this pass
+            if (cur.length == 0 && !marquee && !snap && !arrowDraft) return;
             Paint op = new Paint(Paint.ANTI_ALIAS_FLAG);
             op.setStyle(Paint.Style.STROKE);
             op.setColor(SEL_COLOR);
@@ -2247,6 +2555,173 @@ public class MainActivity extends Activity {
                     c.drawRect(l, t, r, b, sp);
                 }
             }
+            if (arrowDraft) drawArrowPreview(c);                     // v16: STRZALKA preview (line + head)
+        }
+
+        /** v16: STRZALKA preview - the very same arrow shape drawArrows() paints, at the pen colour. */
+        private void drawArrowPreview(Canvas c) {
+            float[] e = arrowPreviewEnds();                          // attach resolved, exactly like the commit
+            float s = camScale;
+            Paint st = new Paint(Paint.ANTI_ALIAS_FLAG);
+            st.setStyle(Paint.Style.STROKE);
+            st.setStrokeCap(Paint.Cap.ROUND);
+            Paint hd = new Paint(Paint.ANTI_ALIAS_FLAG);
+            hd.setStyle(Paint.Style.FILL);
+            float bwp = 3f / Math.max(0.01f, s);                     // same world width the POST sends
+            arrowShape(c, e[0] * s + camX, e[1] * s + camY, e[2] * s + camX, e[3] * s + camY,
+                    toolColor, bwp, st, hd);
+        }
+
+        // =====================================================================================
+        // v16: STRZALKA - draw an arrow from the tablet (pen down = tail, pen up = head)
+        //      and GUM / COFNIJ helpers. Pen thread writes, draw pass reads.
+        // =====================================================================================
+
+        private volatile boolean arrowDrag = false;      // a STRZALKA gesture is in flight
+        private float arX1, arY1, arX2, arY2;            // tail + head, world coords
+        private long arA = 0L, arB = 0L;                 // snapped note/shape ids (0 = free end)
+        private final Rect arrowPrevBox = new Rect();    // screen region painted by the last preview step
+        private long arrowLastMs = 0L;
+        private float arrowLastSx, arrowLastSy;
+
+        /** v16: visible preview endpoints - the attach rules of arrowEnds(), so preview == committed arrow. */
+        private float[] arrowPreviewEnds() {
+            float[] bA = new float[4], bB = new float[4];
+            boolean ha = arA != 0L && bboxOfAttachTarget(arA, false, bA);
+            boolean hb = arB != 0L && bboxOfAttachTarget(arB, false, bB);
+            return arrowEnds(arX1, arY1, arX2, arY2, ha ? bA : null, hb ? bB : null);
+        }
+
+        /** v16: world box around the preview segment + its head (for the regional repaint). */
+        private float[] arrowPreviewBox() {
+            float[] e = arrowPreviewEnds();
+            float s = Math.max(0.01f, camScale);
+            float bw = 3f / s;                           // preview line width in world units
+            float pad = 12f + (10f + 2f * bw);           // head length (world) + safety margin
+            float[] box = newBox();
+            boxAdd(box, Math.min(e[0], e[2]) - pad, Math.min(e[1], e[3]) - pad,
+                        Math.max(e[0], e[2]) + pad, Math.max(e[1], e[3]) + pad);
+            return box;
+        }
+
+        /** v16: repaint the union of the previous and the current preview box (one GU per step). */
+        private void repaintArrowPreview() {
+            if (!arrowDrag || buffer == null) return;
+            Rect now = worldToScreen(arrowPreviewBox(), 14f);
+            Rect u = new Rect(now);
+            if (!arrowPrevBox.isEmpty()) u.union(arrowPrevBox);
+            arrowPrevBox.set(now);
+            repaintRect(u);
+        }
+
+        /** v16: STRZALKA pen-down - the tail; snap it to a nearby note/shape bbox. */
+        void arrowDown(float sx, float sy) {
+            if (buffer == null) return;
+            arX1 = wx(sx); arY1 = wy(sy);
+            arX2 = arX1; arY2 = arY1;
+            arA = snapTarget(arX1, arY1, 0L, null);
+            arB = 0L;
+            arrowDrag = true;
+            arrowPrevBox.setEmpty();
+            arrowLastMs = 0L;
+            arrowLastSx = sx; arrowLastSy = sy;
+            repaintArrowPreview();                       // first frame (tail only)
+        }
+
+        /** v16: STRZALKA pen-move - head follows the pen, preview repainted at DRAG_HZ. */
+        void arrowMove(float sx, float sy, float pr) {
+            if (!arrowDrag || buffer == null) return;
+            arX2 = wx(sx); arY2 = wy(sy);
+            arB = snapTarget(arX2, arY2, arA, null);     // never both ends on the same bbox (zero length)
+            long now = System.currentTimeMillis();
+            if (now - arrowLastMs < SEL_DRAG_MS) return;
+            if (Math.hypot(sx - arrowLastSx, sy - arrowLastSy) < SEL_MIN_REPAINT_PX) return;
+            arrowLastMs = now; arrowLastSx = sx; arrowLastSy = sy;
+            repaintArrowPreview();
+        }
+
+        /** v16: STRZALKA pen-up - erase the preview, POST /api/obj {op:add,k:arrow}; the mirror draws it. */
+        void arrowUp(float sx, float sy) {
+            if (!arrowDrag) return;
+            arX2 = wx(sx); arY2 = wy(sy);
+            arB = snapTarget(arX2, arY2, arA, null);
+            float[] e = arrowPreviewEnds();
+            if (Math.hypot(e[2] - e[0], e[3] - e[1]) < SEL_ARROW_MIN) {
+                arA = 0L; arB = 0L;                     // a snapped pair that collapsed: fall back to free ends
+                e = arrowPreviewEnds();
+            }
+            boolean ok = Math.hypot(e[2] - e[0], e[3] - e[1]) >= SEL_ARROW_MIN;   // server MIN_SHAPE == 20
+            Rect was = new Rect();
+            if (!arrowPrevBox.isEmpty()) was.set(arrowPrevBox);
+            Rect now = worldToScreen(arrowPreviewBox(), 14f);
+            if (was.isEmpty()) was.set(now); else was.union(now);
+            arrowDrag = false;                           // drawSelection stops painting the preview
+            arrowPrevBox.setEmpty();
+            if (!was.isEmpty()) repaintRect(was);        // erase the preview pixels
+            if (!ok) { MainActivity.this.toolMsg = "STRZALKA ZA KROTKA"; return; }
+            float s = Math.max(0.01f, camScale);
+            float bw = Math.max(1f, Math.min(12f, 3f / s));       // viewer arrowWidthNow()
+            String body = "{\"op\":\"add\",\"k\":\"arrow\",\"pg\":0,\"uid\":\"" + UID_TABLET + "\""
+                    + ",\"cid\":\"ta" + System.currentTimeMillis() + "\""
+                    + ",\"x1\":" + num1(r1(e[0])) + ",\"y1\":" + num1(r1(e[1]))
+                    + ",\"x2\":" + num1(r1(e[2])) + ",\"y2\":" + num1(r1(e[3]))
+                    + ",\"c\":\"" + hexOf(toolColor) + "\",\"w\":" + num1(bw)
+                    + ",\"attach\":{\"a\":" + (arA == 0L ? "null" : String.valueOf(arA))
+                    + ",\"b\":" + (arB == 0L ? "null" : String.valueOf(arB)) + "}}";
+            Log.i(TAG, "ARROW_ADD_POST " + body);
+            MainActivity.this.toolMsg = "STRZALKA " + r1(e[0]) + "," + r1(e[1]) + " -> " + r1(e[2]) + "," + r1(e[3]);
+            MainActivity.this.postToolJson("/api/obj", body, "ObjArrow", "STRZALKA FAIL");
+        }
+
+        /** v16: two-finger pan/zoom takes over -> drop the STRZALKA preview in flight (nothing is posted).
+         *  The camera repaint that follows (camDirty) wipes the preview pixels, as in cancelSelDrag(). */
+        private void cancelArrowDrag() {
+            if (!arrowDrag) return;
+            arrowDrag = false;
+            arrowPrevBox.setEmpty();
+        }
+
+        /** v16: GUM hit test in world coords: pick() first (notes/shapes/arrows/strokes), else the
+         *  nearest stroke point within 12 screen px. Returns 0 when nothing is close enough. */
+        long eraseHit(float sx, float sy) {
+            float tol = 12f / Math.max(0.01f, camScale);
+            float x = wx(sx), y = wy(sy);
+            long hit = pick(x, y, tol);
+            if (hit != 0L) return hit;
+            return nearestStroke(x, y, tol);
+        }
+
+        /** v16: id of the stroke with a point within tol world units of (x,y); nearest wins, 0 = none. */
+        private long nearestStroke(float x, float y, float tol) {
+            long best = 0L;
+            float bestD = tol;
+            synchronized (strokes) {
+                for (int i = strokes.size() - 1; i >= 0; i--) {
+                    WStroke s = strokes.get(i);
+                    if (s == null || s.id == 0) continue;
+                    int n = s.pts.size();
+                    for (int k = 0; k < n; k++) {
+                        float[] p = s.pts.get(k);
+                        float d = (float) Math.hypot(x - p[0], y - p[1]);
+                        if (d <= bestD) { bestD = d; best = s.id; }
+                    }
+                }
+            }
+            return best;
+        }
+
+        /** v16: COFNIJ - drop one local stroke now; the render loop repaints when the pen is up. */
+        void removeStrokeLocal(long id) {
+            if (id == 0L) return;
+            boolean changed = false;
+            synchronized (strokes) {
+                for (int i = strokes.size() - 1; i >= 0; i--) {
+                    WStroke s = strokes.get(i);
+                    if (s != null && s.id == id) { strokes.remove(i); changed = true; }
+                }
+            }
+            synchronized (remote) { remote.remove(id); }
+            if (changed) requestRepaintFull();
         }
 
         // ---------------- v14 pen gestures in SEL mode (§7.5, §7.6) - the pen thread only ----------------
@@ -2948,8 +3423,9 @@ public class MainActivity extends Activity {
             gesturing = true;
             gestureActive = true;
             gLastX = midX(e); gLastY = midY(e); gLastDist = Math.max(1f, dist(e));
-            if (active) { end(lastX, lastY); if (board != null) board.strokeEnd(); }   // domknij kreske w toku
+            if (active) { end(lastX, lastY); if (board != null) board.strokeEnd(); pushUndo(curStrokeId); curStrokeId = 0L; }   // domknij kreske w toku
             cancelSelDrag();                                                          // v14: drop a SEL gesture in flight
+            cancelArrowDrag();                                                        // v16: drop a STRZALKA preview in flight
             Log.i(TAG, "GESTURE start x=" + gLastX + " y=" + gLastY + " d=" + gLastDist);
         }
 
@@ -3148,6 +3624,7 @@ public class MainActivity extends Activity {
         void remoteClear() {
             synchronized (strokes) { strokes.clear(); }
             synchronized (remote) { remote.clear(); }
+            MainActivity.this.clearUndo();               // v16: an external clear empties the COFNIJ stack
             repaintWorld();
             pushDirty();
         }

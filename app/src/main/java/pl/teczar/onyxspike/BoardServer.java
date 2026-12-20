@@ -24,6 +24,8 @@ import org.json.JSONObject;
  */
 public class BoardServer {
     private static final String TAG = "ONYXSPIKE";
+    /** Bump whenever assets/viewer.html changes: stale tabs compare it with their own VER and reload. */
+    public static final String UI_VERSION = "v8-20261220-echo-fix";
 
     public interface HtmlSource { String html(); }
 
@@ -133,6 +135,7 @@ public class BoardServer {
                         + "Connection: keep-alive\r\n"
                         + "Access-Control-Allow-Origin: *\r\n\r\n"
                         + "retry: 1000\n\n").getBytes(StandardCharsets.UTF_8));
+                o.write(("data: {\"t\":\"ver\",\"v\":\"" + UI_VERSION + "\"}\n\n").getBytes(StandardCharsets.UTF_8));
                 // #11: snapshot first, then live events — the viewer never starts empty
                 String snap = snapshot();
                 if (!snap.isEmpty()) o.write(snap.getBytes(StandardCharsets.UTF_8));

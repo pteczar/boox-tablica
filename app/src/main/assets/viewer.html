@@ -49,6 +49,7 @@
 <script>
 (() => {
   const W = {{W}}, H = {{H}};
+  const VER = 'v8-20261220-echo-fix';   // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
   const cv = document.getElementById('board');
   const ctx = cv.getContext('2d');
   const dot = document.getElementById('dot');
@@ -318,6 +319,10 @@
   function onEvent(e) {
     let m;
     try { m = JSON.parse(e.data); } catch (_) { return; }
+    if (m.t === 'ver') {
+      if (m.v !== VER) { try { sessionStorage.removeItem('verReload'); } catch (_) {} location.reload(); }
+      return;
+    }
     if (m.t === 'start') {
       window.__board.starts++;
       if (seen.has(m.id)) return;

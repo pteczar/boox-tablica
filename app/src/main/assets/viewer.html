@@ -71,11 +71,27 @@
   }
 
   const done = [];
+  const seen = new Set();
+  window.__board = { opens: 0, starts: 0, pts: 0, ends: 0, resets: 0 };
+
+  function reset() {
+    window.__board.resets++;
+    done.length = 0;
+    seen.clear();
+    current = null;
+    strokes = 0;
+    countEl.textContent = '0 strokes';
+    ctx.clearRect(0, 0, W, H);
+    whiteFill();
+  }
 
   function onEvent(e) {
     let m;
     try { m = JSON.parse(e.data); } catch (_) { return; }
     if (m.t === 'start') {
+      window.__board.starts++;
+      if (seen.has(m.id)) { current = null; return; }   // #11: reconnect replays snapshot — ignore duplicates
+      seen.add(m.id);
       current = { id: m.id, c: m.c, w: m.w, pts: [[m.x, m.y]] };
       strokes++;
       countEl.textContent = strokes + ' strokes';
@@ -109,7 +125,12 @@
 
   function connect() {
     const es = new EventSource('/stream');
-    es.onopen = () => { dot.classList.add('on'); stateEl.textContent = 'live'; };
+    es.onopen = () => {
+      window.__board.opens++;
+      reset();                                     // #11: every (re)connect starts from a fresh snapshot
+      dot.classList.add('on');
+      stateEl.textContent = 'live';
+    };
     es.onerror = () => { dot.classList.remove('on'); stateEl.textContent = 'reconnecting…'; };
     es.onmessage = onEvent;
   }

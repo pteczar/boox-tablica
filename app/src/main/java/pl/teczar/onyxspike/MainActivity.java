@@ -1,6 +1,7 @@
 package pl.teczar.onyxspike;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -18,6 +19,8 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.onyx.android.sdk.api.data.model.StrokeConfig;
@@ -89,6 +92,15 @@ public class MainActivity extends Activity {
         rp.topMargin = 430; rp.rightMargin = 20;
         bReg.setOnClickListener(v -> { toggleRegion(); bReg.setText(regionOn ? "REGION\nON" : "REGION\nOFF"); });
         root.addView(bReg, rp);
+
+        Button bQr = new Button(this);
+        bQr.setText("QR");
+        bQr.setAllCaps(false);
+        FrameLayout.LayoutParams qp = new FrameLayout.LayoutParams(260, 150);
+        qp.gravity = Gravity.TOP | Gravity.START;
+        qp.topMargin = 130; qp.leftMargin = 20;
+        bQr.setOnClickListener(v -> showQr());
+        root.addView(bQr, qp);
 
         setContentView(root);
         ui.post(hudTick);
@@ -207,6 +219,45 @@ public class MainActivity extends Activity {
     };
     private PenReader penReader;
     private BoardServer board;
+    private int boardPort = 0;
+
+    /** #11: dialog with a QR code pointing at the viewer page. */
+    private void showQr() {
+        if (board == null || boardPort <= 0) {
+            Log.w(TAG, "QR_NOT_READY");
+            return;
+        }
+        String url = "http://" + localIp() + ":" + boardPort + "/";
+        try {
+            java.util.Map<com.google.zxing.EncodeHintType, Object> hints =
+                    new java.util.EnumMap<>(com.google.zxing.EncodeHintType.class);
+            hints.put(com.google.zxing.EncodeHintType.MARGIN, 1);
+            com.google.zxing.common.BitMatrix m = new com.google.zxing.qrcode.QRCodeWriter()
+                    .encode(url, com.google.zxing.BarcodeFormat.QR_CODE, 700, 700, hints);
+            Bitmap bmp = Bitmap.createBitmap(700, 700, Bitmap.Config.ARGB_8888);
+            for (int y = 0; y < 700; y++) {
+                for (int x = 0; x < 700; x++) {
+                    bmp.setPixel(x, y, m.get(x, y) ? 0xFF000000 : 0xFFFFFFFF);
+                }
+            }
+            LinearLayout ll = new LinearLayout(this);
+            ll.setOrientation(LinearLayout.VERTICAL);
+            ll.setPadding(30, 30, 30, 30);
+            ImageView iv = new ImageView(this);
+            iv.setImageBitmap(bmp);
+            ll.addView(iv, new LinearLayout.LayoutParams(700, 700));
+            TextView tv = new TextView(this);
+            tv.setText(url);
+            tv.setTextSize(22f);
+            tv.setTextColor(Color.BLACK);
+            tv.setPadding(0, 20, 0, 0);
+            ll.addView(tv);
+            new AlertDialog.Builder(this).setView(ll).setPositiveButton("ZAMKNIJ", null).show();
+            Log.i(TAG, "QR_SHOWN " + url);
+        } catch (Throwable t) {
+            Log.w(TAG, "QR_FAIL " + t);
+        }
+    }
 
     /** P1: starts the HTTP+SSE server that serves the viewer page and streams strokes. */
     private void startBoard() {
@@ -223,6 +274,7 @@ public class MainActivity extends Activity {
                     .replace("{{H}}", String.valueOf(surface.getHeight()));
             board = new BoardServer(8080, () -> html);
             int p = board.start();
+            boardPort = p;
             Log.i(TAG, "BOARD_URL http://" + localIp() + ":" + p + "/");
         } catch (Throwable t) {
             Log.w(TAG, "BOARD_FAIL " + t);

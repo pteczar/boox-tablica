@@ -36,6 +36,16 @@ public class BoardServer {
     private long dropped = 0;
     private final List<Socket> clients = new CopyOnWriteArrayList<>();
 
+    /** #11: every finished stroke is kept so a viewer that joins (or reconnects) gets a snapshot. */
+    private static final class Stroke {
+        long id; int color; float width; int page;
+        final java.util.ArrayList<float[]> pts = new java.util.ArrayList<>();
+    }
+    private static final int MAX_POINTS = 200_000;
+    private final java.util.List<Stroke> history = new java.util.ArrayList<>();
+    private volatile Stroke cur;
+    private int historyPoints = 0;
+
     public BoardServer(int port, HtmlSource html) {
         this.port = port;
         this.html = html;
@@ -94,9 +104,12 @@ public class BoardServer {
                         + "Connection: keep-alive\r\n"
                         + "Access-Control-Allow-Origin: *\r\n\r\n"
                         + "retry: 1000\n\n").getBytes(StandardCharsets.UTF_8));
+                // #11: snapshot first, then live events — the viewer never starts empty
+                String snap = snapshot();
+                if (!snap.isEmpty()) o.write(snap.getBytes(StandardCharsets.UTF_8));
                 o.flush();
                 clients.add(s);
-                Log.i(TAG, "SSE_OPEN clients=" + clients.size());
+                Log.i(TAG, "SSE_OPEN clients=" + clients.size() + " snapshot=" + snap.length() + "B");
                 return;                       // socket stays open; writes come from broadcast()
             }
 
@@ -126,7 +139,16 @@ public class BoardServer {
     private void writeLoop() {
         while (running) {
             String json;
-            try { json = queue.take(); } catch (InterruptedException e) { return; }
+            try {
+                json = queue.poll(15, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) { return; }
+            if (json == null) {                     // #11: keepalive comment, also detects dead clients
+                for (Socket c : clients) {
+                    try { c.getOutputStream().write(": ping\n\n".getBytes(StandardCharsets.UTF_8)); c.getOutputStream().flush(); }
+                    catch (Throwable t) { clients.remove(c); Log.i(TAG, "SSE_DROP clients=" + clients.size()); }
+                }
+                continue;
+            }
             byte[] data = ("data: " + json + "\n\n").getBytes(StandardCharsets.UTF_8);
             for (Socket c : clients) {
                 try {
@@ -143,25 +165,75 @@ public class BoardServer {
 
     public void strokeStart(float x, float y, int color, float width, int page) {
         strokeId++;
+        Stroke st = new Stroke();
+        st.id = strokeId; st.color = color; st.width = width; st.page = page;
+        st.pts.add(new float[]{x, y, 0f});
+        synchronized (history) {
+            history.add(st);
+            cur = st;
+            trimHistoryLocked();
+        }
         enqueue(String.format(Locale.US,
                 "{\"t\":\"start\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"c\":\"#%06X\",\"w\":%.1f,\"pg\":%d}",
                 strokeId, x, y, color & 0xFFFFFF, width, page));
     }
 
     public void strokePoint(float x, float y, float pressure) {
+        Stroke st = cur;
+        if (st != null) {
+            synchronized (history) {
+                st.pts.add(new float[]{x, y, pressure});
+                historyPoints++;
+            }
+        }
         enqueue(String.format(Locale.US,
                 "{\"t\":\"pt\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"pr\":%.2f}", strokeId, x, y, pressure));
     }
 
     public void strokeEnd() {
+        cur = null;
         enqueue(String.format(Locale.US, "{\"t\":\"end\",\"id\":%d}", strokeId));
         if (strokeId % 10 == 0) {
             Log.i(TAG, "STREAM strokes=" + strokeId + " q=" + queue.size()
-                    + " clients=" + clients.size() + " dropped=" + dropped);
+                    + " clients=" + clients.size() + " dropped=" + dropped
+                    + " history=" + history.size() + " pts=" + historyPoints);
         }
     }
 
-    public void clear() { enqueue("{\"t\":\"clear\"}"); }
+    /** Drops the oldest strokes when the history grows past the budget. */
+    private void trimHistoryLocked() {
+        while (historyPoints > MAX_POINTS && history.size() > 1) {
+            Stroke old = history.remove(0);
+            historyPoints -= old.pts.size();
+        }
+    }
+
+    /** All strokes as SSE frames: start + points + end for each. Empty when nothing has been drawn. */
+    private String snapshot() {
+        StringBuilder sb = new StringBuilder(4096);
+        synchronized (history) {
+            for (Stroke st : history) {
+                if (st.pts.isEmpty()) continue;
+                float[] p0 = st.pts.get(0);
+                sb.append(String.format(Locale.US,
+                        "data: {\"t\":\"start\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"c\":\"#%06X\",\"w\":%.1f,\"pg\":%d,\"sn\":1}\n\n",
+                        st.id, p0[0], p0[1], st.color & 0xFFFFFF, st.width, st.page));
+                for (int i = 1; i < st.pts.size(); i++) {
+                    float[] p = st.pts.get(i);
+                    sb.append(String.format(Locale.US,
+                            "data: {\"t\":\"pt\",\"id\":%d,\"x\":%.1f,\"y\":%.1f,\"pr\":%.2f}\n\n",
+                            st.id, p[0], p[1], p[2]));
+                }
+                sb.append(String.format(Locale.US, "data: {\"t\":\"end\",\"id\":%d}\n\n", st.id));
+            }
+        }
+        return sb.toString();
+    }
+
+    public void clear() {
+        synchronized (history) { history.clear(); cur = null; historyPoints = 0; }
+        enqueue("{\"t\":\"clear\"}");
+    }
 
     public int clientCount() { return clients.size(); }
 

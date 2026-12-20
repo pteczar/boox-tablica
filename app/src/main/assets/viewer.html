@@ -120,15 +120,29 @@
     detachIfNeeded(); render();
   }, { passive: false });
 
-  // ---- touch: two-finger pan + pinch ----
+  // ---- touch: one finger pans, two fingers pan + pinch ----
   const tmid = t => [(t[0].clientX + t[1].clientX) / 2, (t[0].clientY + t[1].clientY) / 2];
   const tdist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
-  let pinch = null;
+  let pinch = null, touchDrag = null;
   cv.addEventListener('touchstart', e => {
-    if (e.touches.length === 2) { pinch = { d: tdist(e.touches), m: tmid(e.touches) }; e.preventDefault(); }
+    if (e.touches.length === 1) {
+      touchDrag = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      pinch = null;
+    } else if (e.touches.length === 2) {
+      pinch = { d: tdist(e.touches), m: tmid(e.touches) };
+      touchDrag = null;
+      e.preventDefault();
+    }
   }, { passive: false });
   cv.addEventListener('touchmove', e => {
-    if (pinch && e.touches.length === 2) {
+    if (e.touches.length === 1 && touchDrag) {
+      const t = e.touches[0];
+      cam.tx += t.clientX - touchDrag.x;
+      cam.ty += t.clientY - touchDrag.y;
+      touchDrag = { x: t.clientX, y: t.clientY };
+      detachIfNeeded(); render();
+      e.preventDefault();
+    } else if (pinch && e.touches.length === 2) {
       const m = tmid(e.touches), d = tdist(e.touches);
       zoomAt(m[0], m[1], d / pinch.d);
       cam.tx += m[0] - pinch.m[0]; cam.ty += m[1] - pinch.m[1];
@@ -137,7 +151,13 @@
       e.preventDefault();
     }
   }, { passive: false });
-  cv.addEventListener('touchend', () => { pinch = null; });
+  cv.addEventListener('touchend', e => {
+    pinch = null;
+    touchDrag = (e.touches.length === 1)
+      ? { x: e.touches[0].clientX, y: e.touches[0].clientY }   // 2 -> 1 finger: keep panning smoothly
+      : null;
+  });
+  cv.addEventListener('touchcancel', () => { pinch = null; touchDrag = null; });
 
   followEl.addEventListener('change', () => {
     if (followEl.checked && lastView) fitRect(lastView.x0, lastView.y0, lastView.x1, lastView.y1);

@@ -6,83 +6,157 @@
 <title>BOOX Whiteboard</title>
 <style>
   :root { color-scheme: light; }
-  html, body { margin: 0; height: 100%; background: #f4f4f2; font-family: system-ui, sans-serif; }
-  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
-  canvas { background: #fff; box-shadow: 0 8px 32px rgba(0,0,0,.12); touch-action: none; }
+  html, body { margin: 0; height: 100%; background: #f4f4f2; font-family: system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
   #hud {
-    position: fixed; left: 12px; bottom: 12px; display: flex; gap: 8px; align-items: center;
+    position: fixed; left: 12px; bottom: 12px; display: flex; gap: 10px; align-items: center;
     background: rgba(255,255,255,.92); border: 1px solid #ddd; border-radius: 999px;
-    padding: 6px 12px; font-size: 13px; color: #333;
+    padding: 6px 14px; font-size: 13px; color: #333; user-select: none;
   }
   #dot { width: 9px; height: 9px; border-radius: 50%; background: #c33; }
   #dot.on { background: #2a2; }
+  #hud label { display: flex; gap: 5px; align-items: center; cursor: pointer; }
+  #hud button { font-size: 12px; border: 1px solid #ccc; background: #fff; border-radius: 999px; padding: 2px 10px; cursor: pointer; }
 </style>
 </head>
 <body>
-<div id="wrap"><canvas id="board" width="{{W}}" height="{{H}}"></canvas></div>
-<div id="hud"><span id="dot"></span><span id="state">connecting…</span><span id="count">0 strokes</span></div>
+<canvas id="board"></canvas>
+<div id="hud">
+  <span id="dot"></span><span id="state">connecting…</span><span id="count">0 strokes</span>
+  <label><input type="checkbox" id="follow" checked> follow</label>
+  <button id="fit" title="fit the visible page">Fit</button>
+</div>
 <script>
 (() => {
   const W = {{W}}, H = {{H}};
   const cv = document.getElementById('board');
   const ctx = cv.getContext('2d');
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-
-  function whiteFill() {
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, W, H);
-  }
-  whiteFill();
-
   const dot = document.getElementById('dot');
   const stateEl = document.getElementById('state');
   const countEl = document.getElementById('count');
-  let strokes = 0;
-  let current = null;
+  const followEl = document.getElementById('follow');
 
-  function fit() {
-    const s = Math.min(window.innerWidth / W, window.innerHeight / H) * 0.98;
-    cv.style.width = (W * s) + 'px';
-    cv.style.height = (H * s) + 'px';
-  }
-  window.addEventListener('resize', fit);
-  fit();
-
-  function flush() {
-    ctx.drawImage(cv, 0, 0); // no-op keeps context state; real redraw below
-    ctx.clearRect(0, 0, W, H);
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, W, H);
-    ctx.drawImage(cv, 0, 0);
-  }
-
-  function redrawAll(list) {
-    ctx.clearRect(0, 0, W, H);
-    for (const st of list) {
-      if (!st.pts || st.pts.length < 2) continue;
-      ctx.strokeStyle = st.c || '#000';
-      ctx.lineWidth = st.w || 3;
-      ctx.beginPath();
-      ctx.moveTo(st.pts[0][0], st.pts[0][1]);
-      for (let i = 1; i < st.pts.length; i++) ctx.lineTo(st.pts[i][0], st.pts[i][1]);
-      ctx.stroke();
-    }
-  }
-
-  const done = [];
+  let dpr = 1, vw = 0, vh = 0;
+  const cam = { s: 1, tx: 0, ty: 0 };          // css px = world * s + t
+  const strokes = [];                          // {id, c, w, pts: [[wx, wy], ...]}
   const seen = new Set();
-  window.__board = { opens: 0, starts: 0, pts: 0, ends: 0, resets: 0 };
+  let current = null, strokeCount = 0;
+  let lastView = null;
+  window.__board = { opens: 0, resets: 0, starts: 0, views: 0, cam };
 
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    vw = window.innerWidth; vh = window.innerHeight;
+    cv.width = Math.round(vw * dpr); cv.height = Math.round(vh * dpr);
+    cv.style.width = vw + 'px'; cv.style.height = vh + 'px';
+    render();
+  }
+
+  function fitRect(x0, y0, x1, y1) {
+    const pad = 24;
+    const rw = Math.max(1, x1 - x0), rh = Math.max(1, y1 - y0);
+    cam.s = Math.min((vw - 2 * pad) / rw, (vh - 2 * pad) / rh);
+    cam.tx = (vw - rw * cam.s) / 2 - x0 * cam.s;
+    cam.ty = (vh - rh * cam.s) / 2 - y0 * cam.s;
+    render();
+  }
+
+  function worldTransform() {
+    ctx.setTransform(dpr * cam.s, 0, 0, dpr * cam.s, dpr * cam.tx, dpr * cam.ty);
+  }
+
+  function drawStroke(st) {
+    const p = st.pts;
+    if (!p || p.length < 2) return;
+    ctx.strokeStyle = st.c || '#000';
+    ctx.lineWidth = Math.max(st.w || 3, 0.9 / cam.s);   // never thinner than ~0.9 css px
+    ctx.beginPath();
+    ctx.moveTo(p[0][0], p[0][1]);
+    for (let i = 1; i < p.length; i++) ctx.lineTo(p[i][0], p[i][1]);
+    ctx.stroke();
+  }
+
+  function render() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#f4f4f2';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    worldTransform();
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, W, H);                 // the original page area
+    for (const st of strokes) drawStroke(st);
+  }
+
+  function zoomAt(px, py, k) {
+    const wx = (px - cam.tx) / cam.s, wy = (py - cam.ty) / cam.s;
+    cam.s = Math.max(0.05, Math.min(8, cam.s * k));
+    cam.tx = px - wx * cam.s;
+    cam.ty = py - wy * cam.s;
+  }
+
+  function detachIfNeeded() {
+    if (followEl.checked) followEl.checked = false;
+  }
+
+  // ---- mouse: drag to pan, wheel to zoom ----
+  let drag = null;
+  cv.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'touch') return;
+    cv.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY };
+  });
+  cv.addEventListener('pointermove', e => {
+    if (!drag) return;
+    cam.tx += e.clientX - drag.x; cam.ty += e.clientY - drag.y;
+    drag.x = e.clientX; drag.y = e.clientY;
+    detachIfNeeded(); render();
+  });
+  cv.addEventListener('pointerup', () => { drag = null; });
+  cv.addEventListener('pointercancel', () => { drag = null; });
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015));
+    detachIfNeeded(); render();
+  }, { passive: false });
+
+  // ---- touch: two-finger pan + pinch ----
+  const tmid = t => [(t[0].clientX + t[1].clientX) / 2, (t[0].clientY + t[1].clientY) / 2];
+  const tdist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+  let pinch = null;
+  cv.addEventListener('touchstart', e => {
+    if (e.touches.length === 2) { pinch = { d: tdist(e.touches), m: tmid(e.touches) }; e.preventDefault(); }
+  }, { passive: false });
+  cv.addEventListener('touchmove', e => {
+    if (pinch && e.touches.length === 2) {
+      const m = tmid(e.touches), d = tdist(e.touches);
+      zoomAt(m[0], m[1], d / pinch.d);
+      cam.tx += m[0] - pinch.m[0]; cam.ty += m[1] - pinch.m[1];
+      pinch = { d, m };
+      detachIfNeeded(); render();
+      e.preventDefault();
+    }
+  }, { passive: false });
+  cv.addEventListener('touchend', () => { pinch = null; });
+
+  followEl.addEventListener('change', () => {
+    if (followEl.checked && lastView) fitRect(lastView.x0, lastView.y0, lastView.x1, lastView.y1);
+  });
+  document.getElementById('fit').addEventListener('click', () => {
+    if (lastView) fitRect(lastView.x0, lastView.y0, lastView.x1, lastView.y1);
+    else fitRect(0, 0, W, H);
+    followEl.checked = true;
+  });
+
+  // ---- stream ----
   function reset() {
     window.__board.resets++;
-    done.length = 0;
+    strokes.length = 0;
     seen.clear();
     current = null;
-    strokes = 0;
+    strokeCount = 0;
     countEl.textContent = '0 strokes';
-    ctx.clearRect(0, 0, W, H);
-    whiteFill();
+    render();
   }
 
   function onEvent(e) {
@@ -90,36 +164,37 @@
     try { m = JSON.parse(e.data); } catch (_) { return; }
     if (m.t === 'start') {
       window.__board.starts++;
-      if (seen.has(m.id)) { current = null; return; }   // #11: reconnect replays snapshot — ignore duplicates
+      if (seen.has(m.id)) { current = null; return; }
       seen.add(m.id);
       current = { id: m.id, c: m.c, w: m.w, pts: [[m.x, m.y]] };
-      strokes++;
-      countEl.textContent = strokes + ' strokes';
+      strokes.push(current);
+      strokeCount++;
+      countEl.textContent = strokeCount + ' strokes';
     } else if (m.t === 'pt' && current && m.id === current.id) {
       const p = current.pts;
       const last = p[p.length - 1];
       if (Math.abs(m.x - last[0]) < 0.3 && Math.abs(m.y - last[1]) < 0.3) return;
       p.push([m.x, m.y]);
+      worldTransform();                       // incremental segment (no full redraw)
       ctx.strokeStyle = current.c || '#000';
-      ctx.lineWidth = current.w || 3;
+      ctx.lineWidth = Math.max(current.w || 3, 0.9 / cam.s);
       ctx.beginPath();
       ctx.moveTo(last[0], last[1]);
       ctx.lineTo(m.x, m.y);
       ctx.stroke();
     } else if (m.t === 'end' && current && m.id === current.id) {
-      done.push(current);
       current = null;
     } else if (m.t === 'clear') {
-      done.length = 0;
-      current = null;
-      strokes = 0;
+      strokes.length = 0; current = null; strokeCount = 0;
       countEl.textContent = '0 strokes';
-      ctx.clearRect(0, 0, W, H);
-      whiteFill();
+      render();
     } else if (m.t === 'page') {
-      done.length = 0;
-      current = null;
-      ctx.clearRect(0, 0, W, H);
+      strokes.length = 0; current = null;
+      render();
+    } else if (m.t === 'view') {
+      window.__board.views++;
+      lastView = m;
+      if (followEl.checked) fitRect(m.x0, m.y0, m.x1, m.y1);
     }
   }
 
@@ -127,17 +202,18 @@
     const es = new EventSource('/stream');
     es.onopen = () => {
       window.__board.opens++;
-      reset();                                     // #11: every (re)connect starts from a fresh snapshot
+      reset();
       dot.classList.add('on');
       stateEl.textContent = 'live';
     };
     es.onerror = () => { dot.classList.remove('on'); stateEl.textContent = 'reconnecting…'; };
     es.onmessage = onEvent;
   }
-  connect();
 
-  // double-click clears the local view only (server state untouched)
-  cv.addEventListener('dblclick', () => { ctx.clearRect(0, 0, W, H); });
+  window.addEventListener('resize', () => { resize(); });
+  resize();
+  fitRect(0, 0, W, H);
+  connect();
 })();
 </script>
 </body>

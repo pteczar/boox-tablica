@@ -45,6 +45,8 @@ public class BoardServer {
     private final java.util.List<Stroke> history = new java.util.ArrayList<>();
     private volatile Stroke cur;
     private int historyPoints = 0;
+    /** #16: last camera frame (visible world rect on the tablet) — replayed right after the snapshot. */
+    private volatile String viewJson;
 
     public BoardServer(int port, HtmlSource html) {
         this.port = port;
@@ -107,6 +109,8 @@ public class BoardServer {
                 // #11: snapshot first, then live events — the viewer never starts empty
                 String snap = snapshot();
                 if (!snap.isEmpty()) o.write(snap.getBytes(StandardCharsets.UTF_8));
+                String vj = viewJson;
+                if (vj != null) o.write(("data: " + vj + "\n\n").getBytes(StandardCharsets.UTF_8));
                 o.flush();
                 clients.add(s);
                 Log.i(TAG, "SSE_OPEN clients=" + clients.size() + " snapshot=" + snap.length() + "B");
@@ -233,6 +237,14 @@ public class BoardServer {
     public void clear() {
         synchronized (history) { history.clear(); cur = null; historyPoints = 0; }
         enqueue("{\"t\":\"clear\"}");
+    }
+
+    /** #16: visible world rectangle on the tablet, broadcast so viewers can follow the presenter. */
+    public void setView(float x0, float y0, float x1, float y1) {
+        String j = String.format(Locale.US,
+                "{\"t\":\"view\",\"x0\":%.1f,\"y0\":%.1f,\"x1\":%.1f,\"y1\":%.1f}", x0, y0, x1, y1);
+        viewJson = j;
+        enqueue(j);
     }
 
     public int clientCount() { return clients.size(); }

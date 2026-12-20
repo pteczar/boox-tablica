@@ -7,6 +7,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.RectF;
@@ -15,6 +16,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.widget.Button;
@@ -51,6 +53,7 @@ public class MainActivity extends Activity {
     private volatile int moves = 0, lists = 0, totalPts = 0;
     private volatile long tBegin = 0, tEnd = 0;
     private volatile boolean surfaceReady = false, inited = false;
+    private volatile boolean gestureActive = false;      // #16: two-finger pan/zoom in progress
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -276,6 +279,7 @@ public class MainActivity extends Activity {
             int p = board.start();
             boardPort = p;
             Log.i(TAG, "BOARD_URL http://" + localIp() + ":" + p + "/");
+            if (surface != null) surface.notifyView();            // #16: widzowie startuja z widokiem tabletu
         } catch (Throwable t) {
             Log.w(TAG, "BOARD_FAIL " + t);
         }
@@ -287,12 +291,12 @@ public class MainActivity extends Activity {
         float cx = surface.getWidth() * 0.5f, cy = surface.getHeight() * 0.35f;
         float x0 = cx - 300f;
         surface.begin(x0, cy);
-        if (board != null) board.strokeStart(x0, cy, 0x000000, 3f, 0);
+        if (board != null) board.strokeStart(surface.wx(x0), surface.wy(cy), 0x000000, 3f / surface.camScale, 0);
         for (int i = 1; i <= 120; i++) {
             float x = x0 + i * 5f;
             float y = cy + (float) Math.sin(i / 8.0) * 90f;
             surface.move(x, y, 0.5f);
-            if (board != null) board.strokePoint(x, y, 0.5f);
+            if (board != null) board.strokePoint(surface.wx(x), surface.wy(y), 0.5f);
         }
         surface.end(x0 + 600f, cy);
         if (board != null) board.strokeEnd();
@@ -317,6 +321,7 @@ public class MainActivity extends Activity {
 
     private final PenReader.Listener penListener = new PenReader.Listener() {
         @Override public void onDown(float x, float y, float pr) {
+            if (gestureActive) return;                         // #16: gest dwoma palcami ma pierwszenstwo
             ui.removeCallbacks(pushSessionEnd);
             penDownNow = true;
             tDownNs = System.nanoTime();
@@ -326,15 +331,17 @@ public class MainActivity extends Activity {
                 catch (Throwable t) { Log.w(TAG, "PEN_STATE2 fail " + t); }
             }
             if (surface != null) surface.begin(x, y);
-            if (board != null) board.strokeStart(x, y, 0x000000, 3f, 0);   // P1: stream to viewers
+            if (board != null) board.strokeStart(surface.wx(x), surface.wy(y), 0x000000, 3f / surface.camScale, 0);   // #16: world coords
         }
         @Override public void onMove(float x, float y, float pr) {
+            if (gestureActive) return;
             moves++;
             if (surface != null) surface.move(x, y, pr);
             if (PUSH && surface != null) surface.pushNow();   // REFERENCJA: kafle w trakcie kreski
-            if (board != null) board.strokePoint(x, y, pr);    // P1: stream to viewers
+            if (board != null) board.strokePoint(surface.wx(x), surface.wy(y), pr);    // #16: world coords
         }
         @Override public void onUp(float x, float y, float pr) {
+            if (gestureActive) return;
             tEnd = System.currentTimeMillis();
             penDownNow = false;
             if (surface != null) surface.end(x, y);
@@ -438,6 +445,9 @@ public class MainActivity extends Activity {
                 startBoard();                                        // P1: serwer dla widzow
                 if (getIntent() != null && getIntent().getBooleanExtra("demo", false)) {
                     ui.postDelayed(this::demoStroke, 3000);          // samotest strumienia bez rysika
+                }
+                if (getIntent() != null && getIntent().getBooleanExtra("zoomtest", false)) {
+                    ui.postDelayed(() -> { if (surface != null) surface.setCamera(0.5f, 700f, 500f); }, 6000);
                 }
                 if (PUSH && SESSION_ALWAYS) {
                     ui.postDelayed(() -> {
@@ -564,9 +574,22 @@ public class MainActivity extends Activity {
         }
     };
 
+    static class WStroke {
+        final java.util.ArrayList<float[]> pts = new java.util.ArrayList<>();
+        float w = 3f;
+        int color = Color.BLACK;
+    }
+
     class InkSurface extends SurfaceView implements SurfaceHolder.Callback {
         private Bitmap buffer;
         private Canvas bufCanvas;
+        // #16: world model + camera. screen = world * camScale + (camX, camY)
+        float camX = 0f, camY = 0f, camScale = 1f;
+        final java.util.ArrayList<WStroke> strokes = new java.util.ArrayList<>();
+        private WStroke curW;
+
+        float wx(float sx) { return (sx - camX) / camScale; }
+        float wy(float sy) { return (sy - camY) / camScale; }
         private final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint bmpPaint = new Paint();
         private float lastX = -1, lastY = -1;
@@ -625,6 +648,11 @@ public class MainActivity extends Activity {
             lastX = x; lastY = y; active = true;
             strokeBox.set((int) x - 8, (int) y - 8, (int) x + 8, (int) y + 8);
             dirtyNow.setEmpty();
+            WStroke s = new WStroke();
+            s.w = 3f / camScale;                       // #16: width in world units
+            s.pts.add(new float[]{wx(x), wy(y)});
+            curW = s;
+            synchronized (strokes) { strokes.add(s); }
         }
 
         private void grow(float x, float y) {
@@ -640,6 +668,7 @@ public class MainActivity extends Activity {
             Canvas c = bufCanvas != null ? bufCanvas : new Canvas(buffer);
             pen.setStrokeWidth(2.6f + 2.2f * Math.max(0f, Math.min(1f, pr)));
             c.drawLine(lastX, lastY, x, y, pen);
+            if (curW != null) curW.pts.add(new float[]{wx(x), wy(y)});   // #16: zapis punktu w swiecie
             grow(lastX, lastY); grow(x, y);
             synchronized (dirtyNow) {
                 dirtyNow.union((int) Math.min(lastX, x) - 8, (int) Math.min(lastY, y) - 8,
@@ -847,9 +876,11 @@ public class MainActivity extends Activity {
             if (buffer != null && active && lastX >= 0) {
                 Canvas c = new Canvas(buffer);
                 c.drawLine(lastX, lastY, x, y, pen);
+                if (curW != null) curW.pts.add(new float[]{wx(x), wy(y)});
                 grow(lastX, lastY); grow(x, y);
             }
             active = false; lastX = -1; lastY = -1;
+            curW = null;
             renderAll();
             // "Clean Up on Lift": regionalne GU po obrysie kreski (bez mrugania calego ekranu).
             try {
@@ -857,6 +888,114 @@ public class MainActivity extends Activity {
                         strokeBox.right, strokeBox.bottom, UpdateMode.GU);
                 Log.i(TAG, "V15_GU_REGION " + strokeBox);
             } catch (Throwable t) { Log.w(TAG, "V15_GU_REGION fail " + t); }
+        }
+
+        // ---------------- #16: world repaint + two-finger camera ----------------
+
+        void repaintWorld() {
+            if (buffer == null) return;
+            Canvas c = new Canvas(buffer);
+            c.drawColor(Color.WHITE);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeJoin(Paint.Join.ROUND);
+            synchronized (strokes) {
+                for (WStroke s : strokes) {
+                    if (s.pts.size() < 2) continue;
+                    p.setColor(s.color);
+                    p.setStrokeWidth(Math.max(0.6f, s.w * camScale));
+                    Path path = new Path();
+                    float[] f = s.pts.get(0);
+                    path.moveTo(f[0] * camScale + camX, f[1] * camScale + camY);
+                    for (int i = 1; i < s.pts.size(); i++) {
+                        float[] q = s.pts.get(i);
+                        path.lineTo(q[0] * camScale + camX, q[1] * camScale + camY);
+                    }
+                    c.drawPath(path, p);
+                }
+            }
+            renderAll();
+            synchronized (dirtyNow) { dirtyNow.set(0, 0, buffer.getWidth(), buffer.getHeight()); }
+            notifyView();
+        }
+
+        /** World rectangle currently visible on the tablet -> viewers (follow presenter). */
+        void notifyView() {
+            BoardServer b = board;
+            if (b == null || buffer == null) return;
+            b.setView(wx(0), wy(0), wx(buffer.getWidth()), wy(buffer.getHeight()));
+        }
+
+        private boolean gesturing = false;
+        private float gLastX, gLastY, gLastDist;
+        private long lastCamMs = 0;
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            int action = e.getActionMasked();
+            if (e.getPointerCount() > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) return false;
+            switch (action) {
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    if (e.getPointerCount() == 2) startGesture(e);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (gesturing && e.getPointerCount() >= 2) moveGesture(e);
+                    break;
+                case MotionEvent.ACTION_POINTER_UP:
+                    if (gesturing && e.getPointerCount() <= 2) endGesture();
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (gesturing) endGesture();
+                    break;
+            }
+            return true;
+        }
+
+        private float midX(MotionEvent e) { return (e.getX(0) + e.getX(1)) / 2f; }
+        private float midY(MotionEvent e) { return (e.getY(0) + e.getY(1)) / 2f; }
+        private float dist(MotionEvent e) { return (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1)); }
+
+        private void startGesture(MotionEvent e) {
+            gesturing = true;
+            gestureActive = true;
+            gLastX = midX(e); gLastY = midY(e); gLastDist = Math.max(1f, dist(e));
+            if (active) { end(lastX, lastY); if (board != null) board.strokeEnd(); }   // domknij kreske w toku
+            Log.i(TAG, "GESTURE start x=" + gLastX + " y=" + gLastY + " d=" + gLastDist);
+        }
+
+        private void moveGesture(MotionEvent e) {
+            float nx = midX(e), ny = midY(e);
+            float d = Math.max(1f, dist(e));
+            float wx0 = (gLastX - camX) / camScale;
+            float wy0 = (gLastY - camY) / camScale;
+            float ns = Math.max(0.25f, Math.min(3f, camScale * (d / gLastDist)));
+            camScale = ns;
+            camX = nx - wx0 * ns;
+            camY = ny - wy0 * ns;
+            gLastX = nx; gLastY = ny; gLastDist = d;
+            long now = System.currentTimeMillis();
+            if (now - lastCamMs >= 120) {            // e-ink: ~8 Hz w trakcie gestu
+                lastCamMs = now;
+                repaintWorld();
+                pushDirty();
+            }
+        }
+
+        private void endGesture() {
+            gesturing = false;
+            gestureActive = false;
+            repaintWorld();
+            pushDirty();
+            Log.i(TAG, "GESTURE end cam=" + camX + "," + camY + " s=" + camScale);
+        }
+
+        /** Test hook: sets the camera without fingers (used by `--ez zoomtest true`). */
+        void setCamera(float s, float tx, float ty) {
+            camScale = s; camX = tx; camY = ty;
+            repaintWorld();
+            pushDirty();
+            Log.i(TAG, "CAMERA_SET s=" + s + " t=" + tx + "," + ty);
         }
 
         void renderAll() {

@@ -13,6 +13,19 @@
 
 ## Priorities
 
+### Re-ordered 2026-12-20 (MoA panel, `docs/moa-zoom-files.md`)
+
+The user asked for Miro-style panning plus documents on the board, uploads from tablet **and** PC,
+Drive sync and Miro/FigJam import. Panel verdict on order:
+
+1. **#16 pan/zoom** (now) — world coords + camera; everything else needs world placement.
+2. **#20 persistence + compact seq snapshot** — the board is RAM-only; also the unit later synced to Drive.
+3. **#21 attachments v1** — images + PDF, PC upload (`POST /api/upload`, raw body), `PdfRenderer` on device, no pdf.js; PPTX = "export to PDF" hint.
+4. **#22 Drive** — manual export/import of a board bundle, tablet is the source of truth; no live sync.
+5. **#23 Miro/FigJam** — no API; export to PDF/PNG and drop on the board.
+
+Cuts for now: native PPTX/DOCX parsing, editing from viewers' browsers, CRDT, Miro API, lasso/text/sticky, hard shared camera.
+
 ### P1 — The board for viewers (issue #7) — **MVP delivered**
 Goal: meeting participants see the board in a browser, **zero installation**.
 

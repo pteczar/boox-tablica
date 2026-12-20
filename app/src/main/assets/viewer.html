@@ -35,6 +35,7 @@
   <button id="toolPan" class="on" title="Pan / zoom">&#9995;</button>
   <button id="toolDraw" title="Draw">&#9998;</button>
   <button id="toolErase" title="Eraser (whole stroke)">&#9003;</button>
+  <button id="toolUndo" title="Undo my last stroke">&#8630;</button>
   <span class="sw on" data-c="#111111" style="background:#111111" title="black"></span>
   <span class="sw" data-c="#d92b2b" style="background:#d92b2b" title="red"></span>
   <span class="sw" data-c="#1b6ef3" style="background:#1b6ef3" title="blue"></span>
@@ -49,7 +50,14 @@
 <script>
 (() => {
   const W = {{W}}, H = {{H}};
-  const VER = 'v9-20261220-live-ev';   // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
+  const VER = 'v10-20261220-hardening';   // must match BoardServer.UI_VERSION (mismatch -> auto-reload)
+  const MAX_BATCH = 128, MAX_PTS = 2000, MIN_PX = 1.5;   // pts per upload batch, local stroke point cap, decimation threshold (css px)
+  // per-browser identity (persisted; sent with the 's' batch so the server can attribute strokes to this browser)
+  const uid = (() => {
+    let u = null; try { u = localStorage.getItem('wb_uid'); } catch (_) {}
+    if (!u) { u = 'u' + Math.random().toString(36).slice(2, 8); try { localStorage.setItem('wb_uid', u); } catch (_) {} }
+    return u;
+  })();
   const cv = document.getElementById('board');
   const ctx = cv.getContext('2d');
   const dot = document.getElementById('dot');
@@ -123,8 +131,10 @@
   const toolPan = document.getElementById('toolPan');
   const toolDraw = document.getElementById('toolDraw');
   const toolErase = document.getElementById('toolErase');
+  const toolUndo = document.getElementById('toolUndo');
   let tool = 'pan', drawColor = '#111111';
   const localByCid = new Map();
+  const myIds = [];                            // stack of server ids of strokes THIS browser created (undo)
   let drawing = null, erasing = false;
 
   function setTool(t) {
@@ -137,6 +147,7 @@
   toolPan.addEventListener('click', () => setTool('pan'));
   toolDraw.addEventListener('click', () => setTool('draw'));
   toolErase.addEventListener('click', () => setTool('erase'));
+  toolUndo.addEventListener('click', undoOwn);
   document.querySelectorAll('.sw').forEach(sw => sw.addEventListener('click', () => {
     drawColor = sw.dataset.c;
     document.querySelectorAll('.sw').forEach(x => x.classList.toggle('on', x === sw));
@@ -186,31 +197,62 @@
     }
   }
 
+  // undo the last stroke THIS browser created (never touches other people's strokes)
+  function undoOwn() {
+    if (!myIds.length) return;
+    const id = myIds.pop();
+    const i = strokes.findIndex(s => s.id === id);
+    if (i >= 0) {
+      const st = strokes[i];
+      strokes.splice(i, 1);
+      byId.delete(id);
+      seen.delete(id);
+      if (st.cid) localByCid.delete(st.cid);
+      if (drawing && drawing.st === st) drawing = null;
+      st.uploadDead = true; st.q.length = 0;       // stop any pending upload of the undone stroke
+      strokeCount = Math.max(0, strokeCount - 1);
+      countEl.textContent = strokeCount + ' strokes';
+    }
+    render();
+    sendDel([id]);
+  }
+
   // #28: live batched upload — start / deltas / end, one request in flight per stroke
   function evPost(body) {
     return fetch('/api/ev', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body) }).then(r => r.json()).catch(() => null);
+      body: JSON.stringify(body) }).then(r => r.ok ? r.json() : { err: r.status }).catch(() => null);
   }
   function rnd(p) { return [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]; }
+  // HTTP 413/429/507 (any non-ok): keep the local stroke on screen and stop uploading it (no retry, no throw)
+  function uploadFailed(st, res) {
+    if (!res || !res.err) return false;
+    st.uploadDead = true; st.q.length = 0;
+    return true;
+  }
   function pump(st) {
-    if (st.inFlight) return;
+    if (st.inFlight || st.uploadDead) return;
     if (!st.started) {
       if (!st.q.length) return;
-      const pts = st.q.splice(0, st.q.length);
+      const pts = st.q.splice(0, Math.min(MAX_BATCH, st.q.length));
       st.inFlight = true;
-      evPost({ t: 's', cid: st.cid, pg: 0, c: st.c, w: st.w, pts: pts.map(rnd) }).then(res => {
+      evPost({ t: 's', uid, cid: st.cid, pg: 0, c: st.c, w: st.w, pts: pts.map(rnd) }).then(res => {
         st.inFlight = false;
+        if (st.uploadDead || uploadFailed(st, res)) return;
         st.started = true;
         st.sent = pts.length;
-        if (res && res.id) { st.id = res.id; seen.add(res.id); }
+        if (res && res.id) {
+          st.id = res.id; seen.add(res.id);
+          if (!myIds.includes(res.id)) myIds.push(res.id);   // own stroke -> undoable
+        }
         pump(st);
       });
     } else if (st.q.length) {
       const off = st.sent;
-      const pts = st.q.splice(0, st.q.length);
+      const pts = st.q.splice(0, Math.min(MAX_BATCH, st.q.length));
       st.inFlight = true;
-      evPost({ t: 'p', cid: st.cid, off, pts: pts.map(rnd) }).then(() => {
+      evPost({ t: 'p', cid: st.cid, off, pts: pts.map(rnd) }).then(res => {
         st.inFlight = false;
+        if (st.uploadDead || uploadFailed(st, res)) return;
         st.sent += pts.length;
         pump(st);
       });
@@ -250,7 +292,7 @@
         id: null,
         cid: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
         c: drawColor, w: 3 / cam.s, pts: [[w[0], w[1]]],
-        q: [[w[0], w[1]]], started: false, sent: 0, ended: false, endSent: false, inFlight: false
+        q: [[w[0], w[1]]], started: false, sent: 0, ended: false, endSent: false, inFlight: false, uploadDead: false
       };
       strokes.push(st);
       localByCid.set(st.cid, st);
@@ -271,7 +313,8 @@
       const w = toWorld(e);
       const st = drawing.st;
       const last = st.pts[st.pts.length - 1];
-      if (Math.abs(w[0] - last[0]) * cam.s < 0.7 && Math.abs(w[1] - last[1]) * cam.s < 0.7) return;
+      if (st.pts.length >= MAX_PTS) return;                                    // local point cap: ignore further moves
+      if (Math.hypot(w[0] - last[0], w[1] - last[1]) * cam.s < MIN_PX) return; // decimate moves < 1.5 css px
       st.pts.push([w[0], w[1]]);
       st.q.push([w[0], w[1]]);
       if (st.q.length >= 12) pump(st);
@@ -338,6 +381,7 @@
 
   function reset() {
     window.__board.resets++;
+    myIds.length = 0;                           // after a snapshot reset we no longer know which strokes are ours
     strokes.length = 0;
     seen.clear();
     byId.clear();
